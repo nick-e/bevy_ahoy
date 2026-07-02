@@ -50,7 +50,7 @@ use bevy_ahoy::prelude::*;
 //    DefaultPlugins,
 //    EnhancedInputPlugin,
 //    PhysicsPlugins::default(),
-//    AhoyPlugin::default(),
+//    AhoyPlugins::default(),
 // ))
 // .add_input_context::<PlayerInput>();
 

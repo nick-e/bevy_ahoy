@@ -1,7 +1,0 @@
-# Require `bevy_ecs::children!` to use `[]` braces, instead of `()` or `{}`.
-standard-macro-braces = [
-    { name = "children", brace = "[" },
-    { name = "conditions", brace = "[" },
-    { name = "tasks", brace = "[" },
-    { name = "effects", brace = "[" },
-]
