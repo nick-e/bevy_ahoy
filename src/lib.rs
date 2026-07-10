@@ -149,6 +149,9 @@ pub enum AhoySystems {
 #[derive(Component, Clone, Reflect, PartialEq, Debug)]
 #[cfg_attr(feature = "serialize", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serialize", reflect(Serialize, Deserialize))]
+// Fall back to `Default` for any field left unspecified, so callers can
+// deserialize a sparse config that overrides only the knobs they care about.
+#[cfg_attr(feature = "serialize", serde(default))]
 #[reflect(Component)]
 #[require(
     AccumulatedInput,
