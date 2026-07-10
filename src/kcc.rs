@@ -154,7 +154,13 @@ struct RigidBodyComponents {
 }
 
 fn run_kcc(
-    mut kccs: Query<Ctx>,
+    // Only drive controllers whose derived colliders `setup_collider` has
+    // populated. Before it runs, the character still carries the default empty
+    // `CharacterControllerDerivedProps` collider, whose AABB is degenerate.
+    // `MoveAndSlide` grows that AABB by the prediction distance through
+    // `Aabb::grow`, whose `debug_assert!(min <= max)` fails on a degenerate box
+    // and panics in debug builds.
+    mut kccs: Query<Ctx, With<CharacterControllerDone>>,
     time: Res<Time>,
     move_and_slide: MoveAndSlide,
     // TODO: allow this to be other KCCs
