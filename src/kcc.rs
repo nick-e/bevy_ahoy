@@ -173,6 +173,14 @@ fn run_kcc(
             error!("Cannot update KCC: The collider is in a corrupt state. Skipping.");
             continue;
         };
+        // A non-finite `Position` or `Rotation` (a NaN that reached the
+        // transform) makes the character's collider AABB non-finite. `MoveAndSlide`
+        // grows that AABB by the prediction distance through `Aabb::grow`, whose
+        // `debug_assert!(min <= max)` fails on a non-finite box and panics in debug
+        // builds. Skip the character for this tick until its pose is finite again.
+        if !transform.translation.is_finite() || !transform.rotation.is_finite() {
+            continue;
+        }
         let original_transform = transform;
 
         ctx.output.mantle = None;
