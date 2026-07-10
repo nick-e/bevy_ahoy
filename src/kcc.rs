@@ -150,6 +150,11 @@ struct ColliderComponents {
 #[derive(QueryData)]
 #[query_data(mutable, derive(Debug))]
 struct RigidBodyComponents {
+    lin_vel: Option<Read<LinearVelocity>>,
+    ang_vel: Option<Read<AngularVelocity>>,
+    com: Option<Read<ComputedCenterOfMass>>,
+    pos: Read<Position>,
+    rot: Read<Rotation>,
     friction: Option<Read<Friction>>,
 }
 
@@ -159,7 +164,7 @@ fn run_kcc(
     move_and_slide: MoveAndSlide,
     // TODO: allow this to be other KCCs
     colliders: Query<ColliderComponents, (Without<CharacterController>, Without<Sensor>)>,
-    rigid_bodies: Query<RigidBodyComponents>,
+    rigid_bodies: Query<RigidBodyComponents, Without<CharacterController>>,
     waters: Query<Entity, With<Water>>,
     default_friction: Res<DefaultFriction>,
     physics_transforms: Query<(&Position, &Rotation)>,
@@ -183,7 +188,7 @@ fn run_kcc(
         ctx.state.last_step_down.tick(time.delta());
 
         depenetrate_character(&move_and_slide, &mut ctx, &mut transform);
-        update_grounded(&move_and_slide, &colliders, &time, &mut ctx, &mut transform);
+        update_grounded(&move_and_slide, &colliders, &rigid_bodies, &time, &mut ctx, &mut transform);
 
         handle_crouching(&move_and_slide, &waters, &mut ctx, &mut transform);
 
@@ -226,6 +231,7 @@ fn run_kcc(
                 wish_velocity,
                 &time,
                 &colliders,
+                &rigid_bodies,
                 &move_and_slide,
                 &mut ctx,
                 &mut transform,
@@ -235,6 +241,7 @@ fn run_kcc(
                 &time,
                 &move_and_slide,
                 &colliders,
+                &rigid_bodies,
                 &mut ctx,
                 &mut transform,
             );
@@ -243,6 +250,7 @@ fn run_kcc(
                 wish_velocity,
                 &time,
                 &colliders,
+                &rigid_bodies,
                 &move_and_slide,
                 &mut ctx,
                 &mut transform,
@@ -288,7 +296,7 @@ fn run_kcc(
         }
 
         let was_grounded = ctx.state.grounded.is_some();
-        update_grounded(&move_and_slide, &colliders, &time, &mut ctx, &mut transform);
+        update_grounded(&move_and_slide, &colliders, &rigid_bodies, &time, &mut ctx, &mut transform);
         if was_grounded {
             handle_climbdown(
                 wish_velocity,
@@ -635,6 +643,7 @@ fn handle_mantle_movement(
     time: &Time,
     move_and_slide: &MoveAndSlide,
     colliders: &Query<ColliderComponents>,
+    rigid_bodies: &Query<RigidBodyComponents, Without<CharacterController>>,
     ctx: &mut CtxItem,
     transform: &mut Transform,
 ) {
@@ -673,6 +682,7 @@ fn handle_mantle_movement(
             calculate_platform_movement(
                 mantle_output.ledge_position,
                 &platform,
+                rigid_bodies,
                 time,
                 ctx,
                 transform,
@@ -1181,12 +1191,13 @@ fn closest_wall_normal(
 fn update_grounded(
     move_and_slide: &MoveAndSlide,
     colliders: &Query<ColliderComponents>,
+    rigid_bodies: &Query<RigidBodyComponents, Without<CharacterController>>,
     time: &Time,
     ctx: &mut CtxItem,
     transform: &mut Transform,
 ) {
     if ctx.water.level > WaterLevel::Feet {
-        set_grounded(None, colliders, time, ctx, transform);
+        set_grounded(None, colliders, rigid_bodies, time, ctx, transform);
         return;
     }
     // TODO: reset surface friction here for some reason? something something water
@@ -1201,7 +1212,7 @@ fn update_grounded(
 
     let is_on_ladder = false;
     if moving_up_rapidly || (moving_up && is_on_ladder) {
-        set_grounded(None, colliders, time, ctx, transform);
+        set_grounded(None, colliders, rigid_bodies, time, ctx, transform);
     } else {
         let cast_dir = Dir3::NEG_Y;
         let cast_dist = if ctx.state.platform_velocity.y < 0.0 {
@@ -1213,9 +1224,9 @@ fn update_grounded(
         if let Some(hit) = hit
             && hit.normal1.y >= ctx.cfg.min_walk_cos
         {
-            set_grounded(hit, colliders, time, ctx, transform);
+            set_grounded(hit, colliders, rigid_bodies, time, ctx, transform);
         } else {
-            set_grounded(None, colliders, time, ctx, transform);
+            set_grounded(None, colliders, rigid_bodies, time, ctx, transform);
         }
     }
     // TODO: fire ground changed event
@@ -1258,6 +1269,7 @@ fn cast_move_hands(
 fn set_grounded(
     new_ground: impl Into<Option<MoveHitData>>,
     colliders: &Query<ColliderComponents>,
+    rigid_bodies: &Query<RigidBodyComponents, Without<CharacterController>>,
     time: &Time,
     ctx: &mut CtxItem,
     transform: &mut Transform,
@@ -1269,11 +1281,11 @@ fn set_grounded(
         && let Some(old_ground) = old_ground
         && let Ok(platform) = colliders.get(old_ground.entity)
     {
-        calculate_platform_movement(old_ground.point1, &platform, time, ctx, transform);
+        calculate_platform_movement(old_ground.point1, &platform, rigid_bodies, time, ctx, transform);
     } else if let Some(new_ground) = new_ground
         && let Ok(platform) = colliders.get(new_ground.entity)
     {
-        calculate_platform_movement(new_ground.point1, &platform, time, ctx, transform);
+        calculate_platform_movement(new_ground.point1, &platform, rigid_bodies, time, ctx, transform);
     }
 
     ctx.state.grounded = new_ground;
@@ -1289,23 +1301,42 @@ fn set_grounded(
 fn calculate_platform_movement(
     ground: Vec3,
     platform: &ColliderComponentsReadOnlyItem,
+    rigid_bodies: &Query<RigidBodyComponents, Without<CharacterController>>,
     time: &Time,
     ctx: &mut CtxItem,
     transform: &mut Transform,
 ) {
-    let platform_com = platform.com.map(|c| c.0).unwrap_or(Vec3::ZERO);
-    let platform_lin_vel = platform.lin_vel.map(|v| v.0).unwrap_or(Vec3::ZERO);
-    let platform_ang_vel = platform.ang_vel.map(|v| v.0).unwrap_or(Vec3::ZERO);
+    // Velocity, center of mass, and the body frame live on the rigid *body*, not
+    // the hit collider — which for a multi-collider body (e.g. the ship) is a child
+    // entity carrying only a pose. Resolve the body via `ColliderOf`; for a
+    // single-collider body the two coincide, and the fallbacks cover anything the
+    // body query doesn't supply.
+    let body = rigid_bodies.get(platform.body.body).ok();
+    let body_pos = body.as_ref().map(|b| b.pos.0).unwrap_or(platform.pos.0);
+    let body_rot = body.as_ref().map(|b| b.rot.0).unwrap_or(platform.rot.0);
+    let platform_com = body
+        .as_ref()
+        .and_then(|b| b.com.map(|c| c.0))
+        .or_else(|| platform.com.map(|c| c.0))
+        .unwrap_or(Vec3::ZERO);
+    let platform_lin_vel = body
+        .as_ref()
+        .and_then(|b| b.lin_vel.map(|v| v.0))
+        .or_else(|| platform.lin_vel.map(|v| v.0))
+        .unwrap_or(Vec3::ZERO);
+    let platform_ang_vel = body
+        .as_ref()
+        .and_then(|b| b.ang_vel.map(|v| v.0))
+        .or_else(|| platform.ang_vel.map(|v| v.0))
+        .unwrap_or(Vec3::ZERO);
 
-    let ground_com = (platform.rot.0 * platform_com) + platform.pos.0;
+    let ground_com = (body_rot * platform_com) + body_pos;
     let platform_transform = Transform::IDENTITY
         .with_translation(ground_com)
-        .with_rotation(platform.rot.0);
+        .with_rotation(body_rot);
     let next_platform_transform = Transform::IDENTITY
         .with_translation(ground_com + platform_lin_vel * time.delta_secs())
-        .with_rotation(
-            Quat::from_scaled_axis(platform_ang_vel * time.delta_secs()) * platform.rot.0,
-        );
+        .with_rotation(Quat::from_scaled_axis(platform_ang_vel * time.delta_secs()) * body_rot);
     let mut touch_point = transform.translation;
     touch_point.y = ground.y;
 
@@ -1323,7 +1354,7 @@ fn calculate_platform_movement(
 fn friction(
     time: &Time,
     colliders: &Query<ColliderComponents>,
-    rigid_bodies: &Query<RigidBodyComponents>,
+    rigid_bodies: &Query<RigidBodyComponents, Without<CharacterController>>,
     default_friction: &DefaultFriction,
     ctx: &mut CtxItem,
 ) {
@@ -1451,6 +1482,7 @@ fn handle_jump(
     wish_velocity: Vec3,
     time: &Time,
     colliders: &Query<ColliderComponents>,
+    rigid_bodies: &Query<RigidBodyComponents, Without<CharacterController>>,
     move_and_slide: &MoveAndSlide,
     ctx: &mut CtxItem,
     transform: &mut Transform,
@@ -1472,7 +1504,7 @@ fn handle_jump(
             if jump_time.elapsed() > ctx.cfg.jump_input_buffer {
                 return;
             }
-            set_grounded(None, colliders, time, ctx, transform);
+            set_grounded(None, colliders, rigid_bodies, time, ctx, transform);
             // set last_ground to coyote time to make it not jump again after jumping ungrounds us
             ctx.state.last_ground.set_elapsed(ctx.cfg.coyote_time);
             Vec3::Y
