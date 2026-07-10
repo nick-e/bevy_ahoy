@@ -159,7 +159,12 @@ struct RigidBodyComponents {
 }
 
 fn run_kcc(
-    mut kccs: Query<Ctx>,
+    // Only drive KCCs whose derived colliders have been populated by
+    // `setup_collider`. Without this, a just-hydrated character (or a predicted
+    // one mid-rollback) still carries the default empty `CharacterControllerDerivedProps`
+    // collider, whose AABB is degenerate — avian 0.7 debug-asserts against that
+    // and panics the app.
+    mut kccs: Query<Ctx, With<CharacterControllerDone>>,
     time: Res<Time>,
     move_and_slide: MoveAndSlide,
     // TODO: allow this to be other KCCs
