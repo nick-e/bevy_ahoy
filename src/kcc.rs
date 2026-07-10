@@ -183,6 +183,14 @@ fn run_kcc(
             error!("Cannot update KCC: The collider is in a corrupt state. Skipping.");
             continue;
         };
+        // A predicted character can briefly carry a non-finite `Position`/
+        // `Rotation` on the first tick after spawn (before replicated state
+        // lands) or mid-rollback. That makes `Collider::aabb` degenerate, which
+        // avian 0.7's `MoveAndSlide` debug-asserts against (panicking the whole
+        // app in debug builds). Skip the character until its pose is finite.
+        if !transform.translation.is_finite() || !transform.rotation.is_finite() {
+            continue;
+        }
         let original_transform = transform;
 
         ctx.output.mantle = None;
