@@ -1,10 +1,7 @@
 use core::{fmt::Debug, time::Duration};
 use std::sync::Arc;
 
-use avian3d::{
-    character_controller::move_and_slide::MoveHitData,
-    parry::shape::{Capsule, SharedShape},
-};
+use avian3d::{character_controller::move_and_slide::MoveHitData, parry::shape::SharedShape};
 use bevy_ecs::{
     intern::Interned,
     query::QueryData,
@@ -69,36 +66,50 @@ fn setup_collider(
 
         derived.standing_collider = collider.clone();
 
-        let frac = cfg.crouch_height / standing_height;
-
-        let mut crouching_collider = Collider::from(SharedShape(Arc::from(
-            derived.standing_collider.shape().clone_dyn(),
-        )));
-
-        if crouching_collider.shape().as_capsule().is_some() {
-            let capsule = crouching_collider
-                .shape_mut()
-                .make_mut()
-                .as_capsule_mut()
-                .unwrap();
-            let radius = capsule.radius;
-            let new_height = (cfg.crouch_height - radius).max(0.0);
-            *capsule = Capsule::new_y(new_height / 2.0, radius);
-        } else {
-            // note: well-behaved shapes like cylinders and cuboids will not actually
-            // subdivide when scaled, yay
-            crouching_collider.set_scale(vec3(1.0, frac, 1.0), 16);
-        }
-
-        derived.crouching_collider = Collider::compound(vec![(
-            Vec3::Y * (cfg.crouch_height - standing_height) / 2.0,
-            Rotation::default(),
-            crouching_collider,
-        )]);
+        derived.crouching_collider = make_crouching_collider(
+            &derived.standing_collider,
+            standing_height,
+            cfg.crouch_height,
+        );
 
         derived.hand_collider = Collider::from(cfg.min_ledge_grab_space);
         commands.entity(entity).insert(CharacterControllerDone);
     }
+}
+
+fn make_crouching_collider(
+    standing_collider: &Collider,
+    standing_height: f32,
+    requested_height: f32,
+) -> Collider {
+    let mut crouching_collider = Collider::from(SharedShape(Arc::from(
+        standing_collider.shape_scaled().clone_dyn(),
+    )));
+    let minimum_height = crouching_collider
+        .shape_scaled()
+        .as_capsule()
+        .map_or(f32::EPSILON, |capsule| capsule.radius * 2.0)
+        .min(standing_height);
+    let requested_height = if requested_height.is_finite() {
+        requested_height
+    } else {
+        standing_height
+    };
+    let crouching_height = requested_height.clamp(minimum_height, standing_height);
+
+    if let Some(capsule) = crouching_collider.shape_scaled().as_capsule() {
+        let radius = capsule.radius;
+        crouching_collider = Collider::capsule(radius, crouching_height - radius * 2.0);
+    } else {
+        let fraction = crouching_height / standing_height;
+        crouching_collider.set_scale(vec3(1.0, fraction, 1.0), 16);
+    }
+
+    Collider::compound(vec![(
+        Vec3::Y * (crouching_height - standing_height) / 2.0,
+        Rotation::default(),
+        crouching_collider,
+    )])
 }
 
 #[derive(QueryData)]
@@ -1716,4 +1727,42 @@ pub(crate) fn forward(orientation: Quat) -> Vec3 {
 #[must_use]
 pub(crate) fn right(orientation: Quat) -> Vec3 {
     orientation * Vec3::X
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const RADIUS: f32 = 0.3;
+    const STANDING_SEGMENT_LENGTH: f32 = 0.643_145;
+    const STANDING_HEIGHT: f32 = STANDING_SEGMENT_LENGTH + RADIUS * 2.0;
+
+    #[test]
+    fn crouching_capsule_uses_requested_total_height_and_preserves_bottom() {
+        let standing = Collider::capsule(RADIUS, STANDING_SEGMENT_LENGTH);
+        let standing_aabb = standing.aabb(Vec3::ZERO, Rotation::default());
+        let crouching = make_crouching_collider(&standing, STANDING_HEIGHT, 0.95);
+        let crouching_aabb = crouching.aabb(Vec3::ZERO, Rotation::default());
+
+        assert!((crouching_aabb.size().y - 0.95).abs() < 1.0e-6);
+        assert!((crouching_aabb.min.y - standing_aabb.min.y).abs() < 1.0e-6);
+    }
+
+    #[test]
+    fn crouching_capsule_cannot_be_shorter_than_its_diameter() {
+        let standing = Collider::capsule(RADIUS, STANDING_SEGMENT_LENGTH);
+        let crouching = make_crouching_collider(&standing, STANDING_HEIGHT, 0.2);
+        let crouching_aabb = crouching.aabb(Vec3::ZERO, Rotation::default());
+
+        assert!((crouching_aabb.size().y - RADIUS * 2.0).abs() < 1.0e-6);
+    }
+
+    #[test]
+    fn crouching_collider_never_expands_past_standing_height() {
+        let standing = Collider::capsule(RADIUS, STANDING_SEGMENT_LENGTH);
+        let crouching = make_crouching_collider(&standing, STANDING_HEIGHT, 2.0);
+        let crouching_aabb = crouching.aabb(Vec3::ZERO, Rotation::default());
+
+        assert!((crouching_aabb.size().y - STANDING_HEIGHT).abs() < 1.0e-6);
+    }
 }
