@@ -46,14 +46,19 @@ fn setup(mut commands: Commands) {
         Transform::from_xyz(0.0, 20.0, 0.0),
         Name::new("player"),
         PlayerInput,
-        actions!(PlayerInput[(
-            Action::<Movement>::new(),
-            DeadZone::default(),
-            Bindings::spawn(Cardinal::wasd_keys()),
-        )]),
+        actions!(
+            PlayerInput[(
+                Action::<Movement>::new(),
+                DeadZone::default(),
+                Bindings::spawn(Cardinal::wasd_keys()),
+            )]
+        ),
     ));
 
-    commands.spawn((Camera3d::default(), Transform::from_xyz(0.0, 10.0, 30.0).looking_at(Vec3::Y * 5.0, Vec3::Y)));
+    commands.spawn((
+        Camera3d::default(),
+        Transform::from_xyz(0.0, 10.0, 30.0).looking_at(Vec3::Y * 5.0, Vec3::Y),
+    ));
 }
 
 fn probe(

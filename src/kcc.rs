@@ -1,3 +1,6 @@
+use core::{fmt::Debug, time::Duration};
+use std::sync::Arc;
+
 use avian3d::{
     character_controller::move_and_slide::MoveHitData,
     parry::shape::{Capsule, SharedShape},
@@ -10,9 +13,6 @@ use bevy_ecs::{
     system::lifetimeless::{Read, Write},
 };
 use bevy_math::Affine3A;
-use core::fmt::Debug;
-use core::time::Duration;
-use std::sync::Arc;
 use tracing::{error, warn};
 
 use crate::{
@@ -85,7 +85,8 @@ fn setup_collider(
             let new_height = (cfg.crouch_height - radius).max(0.0);
             *capsule = Capsule::new_y(new_height / 2.0, radius);
         } else {
-            // note: well-behaved shapes like cylinders and cuboids will not actually subdivide when scaled, yay
+            // note: well-behaved shapes like cylinders and cuboids will not actually
+            // subdivide when scaled, yay
             crouching_collider.set_scale(vec3(1.0, frac, 1.0), 16);
         }
 
@@ -201,7 +202,14 @@ fn run_kcc(
         ctx.state.last_step_down.tick(time.delta());
 
         depenetrate_character(&move_and_slide, &mut ctx, &mut transform);
-        update_grounded(&move_and_slide, &colliders, &rigid_bodies, &time, &mut ctx, &mut transform);
+        update_grounded(
+            &move_and_slide,
+            &colliders,
+            &rigid_bodies,
+            &time,
+            &mut ctx,
+            &mut transform,
+        );
 
         handle_crouching(&move_and_slide, &waters, &mut ctx, &mut transform);
 
@@ -269,8 +277,9 @@ fn run_kcc(
                 &mut transform,
             );
 
-            // Friction is handled before we add in any base velocity. That way, if we are on a conveyor,
-            //  we don't slow when standing still, relative to the conveyor.
+            // Friction is handled before we add in any base velocity. That way, if we are
+            // on a conveyor,  we don't slow when standing still, relative to
+            // the conveyor.
             friction(
                 &time,
                 &colliders,
@@ -309,7 +318,14 @@ fn run_kcc(
         }
 
         let was_grounded = ctx.state.grounded.is_some();
-        update_grounded(&move_and_slide, &colliders, &rigid_bodies, &time, &mut ctx, &mut transform);
+        update_grounded(
+            &move_and_slide,
+            &colliders,
+            &rigid_bodies,
+            &time,
+            &mut ctx,
+            &mut transform,
+        );
         if was_grounded {
             handle_climbdown(
                 wish_velocity,
@@ -766,7 +782,8 @@ fn update_crane_state(
     };
 
     ctx.input.craned = None;
-    // Ensure we don't immediately jump on the surface if crane and jump are bound to the same key
+    // Ensure we don't immediately jump on the surface if crane and jump are bound
+    // to the same key
     ctx.input.jumped = None;
     ctx.input.mantled = None;
     ctx.input.tac = None;
@@ -845,7 +862,8 @@ fn available_ledge_height(
     let up_dist = hit.map(|hit| hit.distance).unwrap_or(cast_len);
     transform.translation += cast_dir * up_dist;
 
-    // Move onto ledge (penetration explicitly allowed since the ledge can be below a wall)
+    // Move onto ledge (penetration explicitly allowed since the ledge can be below
+    // a wall)
     transform.translation += -wall_normal * min_depth;
 
     // Move down
@@ -893,7 +911,8 @@ fn available_ledge_height(
         return None;
     }
 
-    // If we can get to the end pos without any hits, this is just a regular old slope on the ground.
+    // If we can get to the end pos without any hits, this is just a regular old
+    // slope on the ground.
     let end_pos = ledge_pos + cast_dir * hit.distance;
     cast_move(
         end_pos - transform.translation,
@@ -935,7 +954,8 @@ fn update_mantle_state(
 
     ctx.input.craned = None;
     ctx.input.mantled = None;
-    // Ensure we don't immediately jump on the surface if mantle and jump are bound to the same key
+    // Ensure we don't immediately jump on the surface if mantle and jump are bound
+    // to the same key
     ctx.input.jumped = None;
 
     ctx.state.mantle = Some(mantle_state);
@@ -999,7 +1019,8 @@ fn available_mantle_height(
     let radius = ctx.derived.radius(&ctx.state);
     let hand_to_wall_dist =
         radius + ctx.cfg.move_and_slide.skin_width + ctx.cfg.min_ledge_grab_space.half_size.z;
-    // Move onto ledge (penetration explicitly allowed since the ledge can be below a wall)
+    // Move onto ledge (penetration explicitly allowed since the ledge can be below
+    // a wall)
     transform.translation += -wall_normal * hand_to_wall_dist;
 
     // Move down
@@ -1294,11 +1315,25 @@ fn set_grounded(
         && let Some(old_ground) = old_ground
         && let Ok(platform) = colliders.get(old_ground.entity)
     {
-        calculate_platform_movement(old_ground.point1, &platform, rigid_bodies, time, ctx, transform);
+        calculate_platform_movement(
+            old_ground.point1,
+            &platform,
+            rigid_bodies,
+            time,
+            ctx,
+            transform,
+        );
     } else if let Some(new_ground) = new_ground
         && let Ok(platform) = colliders.get(new_ground.entity)
     {
-        calculate_platform_movement(new_ground.point1, &platform, rigid_bodies, time, ctx, transform);
+        calculate_platform_movement(
+            new_ground.point1,
+            &platform,
+            rigid_bodies,
+            time,
+            ctx,
+            transform,
+        );
     }
 
     ctx.state.grounded = new_ground;
@@ -1518,7 +1553,8 @@ fn handle_jump(
                 return;
             }
             set_grounded(None, colliders, rigid_bodies, time, ctx, transform);
-            // set last_ground to coyote time to make it not jump again after jumping ungrounds us
+            // set last_ground to coyote time to make it not jump again after jumping
+            // ungrounds us
             ctx.state.last_ground.set_elapsed(ctx.cfg.coyote_time);
             Vec3::Y
         };
@@ -1635,8 +1671,8 @@ fn is_intersecting(
 ) -> bool {
     let mut intersecting = false;
     // No need to worry about skin width, depenetration will take care of it.
-    // If we used skin width, we could not stand up if we are closer than skin width to the ground,
-    // which happens when going under a slope.
+    // If we used skin width, we could not stand up if we are closer than skin width
+    // to the ground, which happens when going under a slope.
     move_and_slide.spatial_query.shape_intersections_callback(
         ctx.derived.collider(&ctx.state),
         transform.translation,
@@ -1661,8 +1697,8 @@ pub(crate) fn spin_character_look(
         if state.grounded.is_none() {
             continue;
         }
-        // Note: we're doing this using Quats (instead of just adding to the yaw) to avoid dealing
-        // wrap around of angles.
+        // Note: we're doing this using Quats (instead of just adding to the yaw) to
+        // avoid dealing wrap around of angles.
         *look = CharacterLook::from_quat(
             Quat::from_rotation_y(state.platform_angular_velocity.y * time.delta_secs())
                 * look.to_quat(),

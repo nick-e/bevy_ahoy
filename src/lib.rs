@@ -2,18 +2,16 @@
 
 /// Everything you need to get started with `bevy_ahoy`
 pub mod prelude {
-    pub(crate) use {
-        avian3d::prelude::*,
-        bevy_app::prelude::*,
-        bevy_derive::{Deref, DerefMut},
-        bevy_ecs::prelude::*,
-        bevy_enhanced_input::prelude::*,
-        bevy_math::prelude::*,
-        bevy_reflect::prelude::*,
-        bevy_time::prelude::*,
-        bevy_transform::prelude::*,
-        bevy_utils::prelude::*,
-    };
+    pub(crate) use avian3d::prelude::*;
+    pub(crate) use bevy_app::prelude::*;
+    pub(crate) use bevy_derive::{Deref, DerefMut};
+    pub(crate) use bevy_ecs::prelude::*;
+    pub(crate) use bevy_enhanced_input::prelude::*;
+    pub(crate) use bevy_math::prelude::*;
+    pub(crate) use bevy_reflect::prelude::*;
+    pub(crate) use bevy_time::prelude::*;
+    pub(crate) use bevy_transform::prelude::*;
+    pub(crate) use bevy_utils::prelude::*;
 
     pub use crate::{
         AhoyPlugins, AhoySystems, CharacterController, CharacterControllerState,
@@ -24,7 +22,6 @@ pub mod prelude {
         },
         water::{Water, WaterLevel, WaterState},
     };
-
     #[cfg(feature = "pickup")]
     pub use crate::{
         PickupConfig,
@@ -33,8 +30,8 @@ pub mod prelude {
     };
 }
 
-#[cfg(feature = "pickup")]
-pub use crate::pickup_glue::AhoyPickupGluePlugin;
+use core::time::Duration;
+
 #[cfg(feature = "pickup")]
 use avian_pickup::AvianPickupPlugin;
 #[cfg(feature = "pickup")]
@@ -46,18 +43,19 @@ pub use avian_pickup::{
         AvianPickupActorThrowConfig as PickupThrowConfig,
     },
 };
+use avian3d::character_controller::move_and_slide::MoveHitData;
+use bevy_app::PluginGroupBuilder;
+use bevy_ecs::{entity::MapEntities, intern::Interned, schedule::ScheduleLabel};
+use bevy_time::Stopwatch;
 
+#[cfg(feature = "pickup")]
+pub use crate::pickup_glue::AhoyPickupGluePlugin;
 pub use crate::{
     camera::AhoyCameraPlugin, dynamics::AhoyDynamicPlugin,
     fixed_update_utils::AhoyFixedUpdateUtilsPlugin, input::AhoyInputPlugin, kcc::AhoyKccPlugin,
     water::AhoyWaterPlugin,
 };
 use crate::{input::AccumulatedInput, prelude::*};
-use avian3d::character_controller::move_and_slide::MoveHitData;
-use bevy_app::PluginGroupBuilder;
-use bevy_ecs::{entity::MapEntities, intern::Interned, schedule::ScheduleLabel};
-use bevy_time::Stopwatch;
-use core::time::Duration;
 
 pub mod camera;
 mod dynamics;
@@ -70,7 +68,8 @@ mod water;
 
 /// Plugin group for Ahoy's internal plugins.
 ///
-/// It requires you to add [`PhysicsPlugins`] and [`EnhancedInputPlugin`] to work properly.
+/// It requires you to add [`PhysicsPlugins`] and [`EnhancedInputPlugin`] to
+/// work properly.
 ///
 /// Also adds [`AvianPickupPlugin`] if `pickup` feature is enabled.
 pub struct AhoyPlugins {
@@ -78,7 +77,8 @@ pub struct AhoyPlugins {
 }
 
 impl AhoyPlugins {
-    /// Create a new plugin group in the given schedule. The default is [`FixedPostUpdate`].
+    /// Create a new plugin group in the given schedule. The default is
+    /// [`FixedPostUpdate`].
     pub fn new(schedule: impl ScheduleLabel) -> Self {
         Self {
             schedule: schedule.intern(),
@@ -295,8 +295,8 @@ pub struct CharacterLook {
     pub yaw: f32,
     /// The pitch the character is looking at (relative to the character).
     ///
-    /// For normal movement, this is not necessary, but for actions like swimming, this affects the
-    /// direction the character will swim in.
+    /// For normal movement, this is not necessary, but for actions like
+    /// swimming, this affects the direction the character will swim in.
     pub pitch: f32,
 }
 
@@ -319,8 +319,8 @@ impl CharacterLook {
 
     /// Creates a [`Quat`] corresponding to this look direction.
     ///
-    /// Unlike [`Self::apply_to_quat`], this does not mutate an existing [`Quat`], so there's no
-    /// roll to preserve.
+    /// Unlike [`Self::apply_to_quat`], this does not mutate an existing
+    /// [`Quat`], so there's no roll to preserve.
     pub fn to_quat(&self) -> Quat {
         Quat::from_euler(EulerRot::YXZ, self.yaw, self.pitch, 0.0)
     }
@@ -332,11 +332,11 @@ impl CharacterLook {
 #[reflect(Component)]
 pub struct CharacterControllerState {
     pub orientation: Quat,
-    /// The velocity of the platform that the character is standing on (or has recently jumped off
-    /// of).
+    /// The velocity of the platform that the character is standing on (or has
+    /// recently jumped off of).
     pub platform_velocity: Vec3,
-    /// The angular velocity of the platform that the character is standing on (or has recently
-    /// jumped off of).
+    /// The angular velocity of the platform that the character is standing on
+    /// (or has recently jumped off of).
     pub platform_angular_velocity: Vec3,
     pub grounded: Option<MoveHitData>,
     pub crouching: bool,
@@ -384,13 +384,16 @@ fn max_stopwatch() -> Stopwatch {
     watch
 }
 
-/// Properties derived for a [`CharacterController`] that are constant for a character.
+/// Properties derived for a [`CharacterController`] that are constant for a
+/// character.
 #[derive(Component, Clone, Debug, Default)]
 #[cfg_attr(feature = "serialize", derive(serde::Serialize, serde::Deserialize))]
 pub struct CharacterControllerDerivedProps {
-    /// The collider for the primary movement used when the character is standing.
+    /// The collider for the primary movement used when the character is
+    /// standing.
     pub standing_collider: Collider,
-    /// The collider for the primary movement used when the character is crouching.
+    /// The collider for the primary movement used when the character is
+    /// crouching.
     pub crouching_collider: Collider,
     /// The collider representing the hands for mantling.
     pub hand_collider: Collider,
@@ -473,9 +476,10 @@ impl CharacterControllerDerivedProps {
 
 /// Properties computed during movement useful for gameplay systems.
 ///
-/// Note this only includes results that are "transient" for a frame (or in other words, is
-/// exclusively an output). For example, while "crouching" is technically a result of movement, it
-/// is also used as input in the next frame.
+/// Note this only includes results that are "transient" for a frame (or in
+/// other words, is exclusively an output). For example, while "crouching" is
+/// technically a result of movement, it is also used as input in the next
+/// frame.
 #[derive(Component, Reflect, PartialEq, Debug, Default)]
 #[cfg_attr(feature = "serialize", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serialize", reflect(Serialize, Deserialize))]
@@ -491,7 +495,8 @@ pub struct CharacterControllerOutput {
 
 /// Properties computing while mantling.
 ///
-/// These are properties about the mantle that are transient and are not needed for future updates.
+/// These are properties about the mantle that are transient and are not needed
+/// for future updates.
 #[derive(Clone, Reflect, PartialEq, Debug)]
 #[cfg_attr(feature = "serialize", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serialize", reflect(Serialize, Deserialize))]
@@ -512,27 +517,33 @@ pub struct TouchingEntity {
     /// The entity of the collider that was hit by the shape.
     pub entity: Entity,
 
-    /// The maximum distance that is safe to move in the given direction so that the collider
-    /// still keeps a distance of `skin_width` to the other colliders.
+    /// The maximum distance that is safe to move in the given direction so that
+    /// the collider still keeps a distance of `skin_width` to the other
+    /// colliders.
     ///
     /// This is `0.0` when any of the following is true:
     ///
     /// - The collider started off intersecting another collider.
-    /// - The collider is moving toward another collider that is already closer than `skin_width`.
+    /// - The collider is moving toward another collider that is already closer
+    ///   than `skin_width`.
     ///
-    /// If you want to know the real distance to the next collision, use [`Self::collision_distance`].
+    /// If you want to know the real distance to the next collision, use
+    /// [`Self::collision_distance`].
     pub distance: f32,
 
     /// The hit point on the shape that was hit, expressed in world space.
     pub point: Vec3,
 
-    /// The outward surface normal on the hit shape at `point`, expressed in world space.
+    /// The outward surface normal on the hit shape at `point`, expressed in
+    /// world space.
     pub normal: Dir3,
 
-    /// The position of the collider at the time of the move and slide iteration.
+    /// The position of the collider at the time of the move and slide
+    /// iteration.
     pub character_position: Vec3,
 
-    /// The velocity of the collider at the time of the move and slide iteration.
+    /// The velocity of the collider at the time of the move and slide
+    /// iteration.
     pub character_velocity: Vec3,
 
     /// The raw distance to the next collision, not respecting skin width.

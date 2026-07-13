@@ -3,11 +3,12 @@ use avian_pickup::input::{AvianPickupAction, AvianPickupInput};
 use bevy_ecs::entity::MapEntities;
 use bevy_time::Stopwatch;
 
-use crate::CharacterControllerState;
-use crate::kcc::{forward, right};
-use crate::prelude::*;
-
-use crate::fixed_update_utils::did_fixed_timestep_run_this_frame;
+use crate::{
+    CharacterControllerState,
+    fixed_update_utils::did_fixed_timestep_run_this_frame,
+    kcc::{forward, right},
+    prelude::*,
+};
 
 pub struct AhoyInputPlugin;
 
@@ -96,7 +97,8 @@ pub struct DropObject;
 #[action_output(bool)]
 pub struct ThrowObject;
 
-/// Input accumulated since the last fixed update loop. Is cleared after every fixed update loop.
+/// Input accumulated since the last fixed update loop. Is cleared after every
+/// fixed update loop.
 #[derive(Component, Clone, Reflect, PartialEq, Default, Debug, MapEntities)]
 #[cfg_attr(feature = "serialize", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serialize", reflect(Serialize, Deserialize))]

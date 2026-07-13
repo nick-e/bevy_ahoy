@@ -102,8 +102,9 @@ pub(crate) fn sync_camera_transform(
     for (mut camera_transform, camera) in cameras.iter_mut() {
         if let Ok((kcc_transform, cfg, state, derived)) = kccs.get(camera.character_controller) {
             let height = derived
-                // changing the collider does not change the transform, so to get the correct position for the feet,
-                // we need to use the collider we spawned with.
+                // changing the collider does not change the transform, so to get the correct
+                // position for the feet, we need to use the collider we spawned
+                // with.
                 .standing_collider
                 .aabb(Vec3::default(), Rotation::default())
                 .size()
