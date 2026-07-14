@@ -14,7 +14,8 @@ pub mod prelude {
     pub(crate) use bevy_utils::prelude::*;
 
     pub use crate::{
-        AhoyPlugins, AhoySystems, CharacterController, CharacterControllerState,
+        AhoyPlugins, AhoySystems, CharacterController, CharacterControllerState, CraneState,
+        TraversalCandidate, TraversalKind, TraversalProbe,
         camera::{CharacterControllerCamera, CharacterControllerCameraOf},
         input::{
             Climbdown, Crane, Crouch, GlobalMovement, Jump, Mantle, Movement, RotateCamera, SwimUp,
@@ -184,7 +185,10 @@ pub struct CharacterController {
     pub gravity: f32,
     pub water_gravity: f32,
     pub step_size: f32,
-    pub crane_height: f32,
+    /// Maximum floor-relative ledge height for grounded crane traversal.
+    pub grounded_crane_height: f32,
+    /// Maximum floor-relative ledge height for airborne crane traversal.
+    pub airborne_crane_height: f32,
     pub crouch_speed_scale: f32,
     pub speed: f32,
     pub air_speed: f32,
@@ -205,20 +209,27 @@ pub struct CharacterController {
     pub jump_crane_chain_time: Duration,
     pub crane_input_buffer: Duration,
     pub mantle_input_buffer: Duration,
+    /// Maximum age of a buffered climbdown request.
     pub climbdown_input_buffer: Duration,
+    /// Minimum time between crane or mantle starts.
+    pub traversal_cooldown: Duration,
     pub min_step_ledge_space: f32,
     pub min_crane_ledge_space: f32,
+    /// Minimum horizontal top-surface depth required for a mantle.
     pub min_mantle_ledge_space: f32,
+    /// Maximum airborne vertical ledge cast for mantle traversal.
     pub mantle_height: f32,
     pub min_crane_cos: f32,
     pub min_mantle_cos: f32,
+    /// The minimum body-forward alignment with a mantle wall.
+    pub min_mantle_facing_cos: f32,
     pub crane_speed: f32,
-    pub mantle_speed: f32,
+    /// Maximum mantle-attachment acceleration in meters per second squared.
+    pub max_mantle_acceleration: f32,
     pub min_ledge_grab_space: Cuboid,
-    pub climb_pull_up_height: f32,
+    /// Fixed vertical offset from a mantle ledge to the character body origin.
+    pub mantle_body_offset_y: f32,
     pub max_ledge_grab_distance: f32,
-    pub climb_reverse_sin: f32,
-    pub climb_sensitivity: f32,
 }
 
 impl Default for CharacterController {
@@ -261,6 +272,7 @@ impl Default for CharacterController {
             step_down_detection_distance: 0.2,
             min_crane_cos: 50.0_f32.to_radians().cos(),
             min_mantle_cos: 50.0_f32.to_radians().cos(),
+            min_mantle_facing_cos: 30.0_f32.to_radians().cos(),
             min_step_ledge_space: 0.2,
             min_crane_ledge_space: 0.35,
             min_mantle_ledge_space: 0.5,
@@ -270,15 +282,15 @@ impl Default for CharacterController {
             crane_input_buffer: Duration::from_millis(200),
             mantle_input_buffer: Duration::from_millis(50),
             climbdown_input_buffer: Duration::from_millis(150),
-            crane_height: 1.5,
+            traversal_cooldown: Duration::from_millis(100),
+            grounded_crane_height: 1.5,
+            airborne_crane_height: 1.0,
             mantle_height: 1.0,
             crane_speed: 11.0,
-            mantle_speed: 5.0,
+            max_mantle_acceleration: 40.0,
             min_ledge_grab_space: Cuboid::new(0.2, 0.1, 0.2),
-            climb_pull_up_height: 0.3,
+            mantle_body_offset_y: -1.0,
             max_ledge_grab_distance: 0.3,
-            climb_reverse_sin: 40.0_f32.to_radians().sin(),
-            climb_sensitivity: 2.5,
         }
     }
 }
@@ -332,11 +344,10 @@ impl CharacterLook {
 #[reflect(Component)]
 pub struct CharacterControllerState {
     pub orientation: Quat,
-    /// The velocity of the platform that the character is standing on (or has
-    /// recently jumped off of).
+    /// The velocity inherited from grounded support or an active mantle ledge.
     pub platform_velocity: Vec3,
-    /// The angular velocity of the platform that the character is standing on
-    /// (or has recently jumped off of).
+    /// The angular velocity inherited from grounded support or an active mantle
+    /// ledge.
     pub platform_angular_velocity: Vec3,
     pub grounded: Option<MoveHitData>,
     pub crouching: bool,
@@ -345,7 +356,10 @@ pub struct CharacterControllerState {
     pub last_tac: Stopwatch,
     pub last_step_up: Stopwatch,
     pub last_step_down: Stopwatch,
-    pub crane_height_left: Option<f32>,
+    /// Time since the most recent crane or mantle started.
+    pub last_traversal: Stopwatch,
+    /// The current state of the crane, if a crane is in progress.
+    pub crane: Option<CraneState>,
     /// The current state of the mantle, if a mantle is in progress.
     ///
     /// This is [`None`] if a mantle is not in progress.
@@ -365,17 +379,41 @@ impl Default for CharacterControllerState {
             last_tac: max_stopwatch(),
             last_step_up: max_stopwatch(),
             last_step_down: max_stopwatch(),
-            crane_height_left: None,
+            last_traversal: max_stopwatch(),
+            crane: None,
             mantle: None,
         }
     }
 }
 
+/// The state of a crane in progress.
+#[derive(Clone, Copy, Reflect, PartialEq, Debug)]
+#[cfg_attr(feature = "serialize", derive(serde::Serialize, serde::Deserialize))]
+pub struct CraneState {
+    height_left: f32,
+    move_distance_left: f32,
+    direction: Dir3,
+}
+
 /// The state of a mantle in progress.
-#[derive(Clone, Reflect, PartialEq, Debug)]
+#[derive(Clone, Copy, Reflect, PartialEq, Debug)]
 #[cfg_attr(feature = "serialize", derive(serde::Serialize, serde::Deserialize))]
 pub struct MantleState {
-    pub height_left: f32,
+    /// The current world-space top contact on the mantle ledge.
+    pub ledge_position: Vec3,
+    /// The world-space offset from the ledge contact to the character body.
+    pub body_offset_from_ledge: Vec3,
+    /// The collider that supplied the top contact.
+    pub ledge_entity: Entity,
+    /// The current world-space outward normal of the mantle wall.
+    pub wall_normal: Dir3,
+    /// The body yaw offset from the ledge-facing direction.
+    pub look_yaw_offset: f32,
+    /// The previous ledge-driven velocity of the body attachment target.
+    pub attachment_velocity: Option<Vec3>,
+    /// The current attachment-target displacement not realized by the
+    /// character.
+    pub attachment_follow_error: f32,
 }
 
 fn max_stopwatch() -> Stopwatch {
@@ -414,6 +452,18 @@ impl CharacterControllerDerivedProps {
             .compute_local_aabb()
             .maxs
             .y
+    }
+
+    /// Returns the standing body-origin height above the character ground
+    /// plane.
+    pub fn standing_body_height(&self, skin_width: f32) -> f32 {
+        -self
+            .standing_collider
+            .shape_scaled()
+            .compute_local_aabb()
+            .mins
+            .y
+            + skin_width
     }
 
     pub fn pos_to_feet_dist(&self, state: &CharacterControllerState) -> f32 {
@@ -474,6 +524,33 @@ impl CharacterControllerDerivedProps {
     }
 }
 
+/// Enables traversal-candidate collision probes for a character controller.
+#[derive(Component, Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash, Reflect)]
+#[reflect(Component)]
+pub struct TraversalProbe;
+
+/// The traversal mode available at a probed ledge.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Reflect)]
+#[cfg_attr(feature = "serialize", derive(serde::Serialize, serde::Deserialize))]
+pub enum TraversalKind {
+    /// The character can move over the ledge without hanging from it.
+    Crane,
+    /// The character can hang from the ledge.
+    Mantle,
+}
+
+/// A ledge that the character could traverse from its current state.
+#[derive(Clone, Copy, Debug, PartialEq, Reflect)]
+#[cfg_attr(feature = "serialize", derive(serde::Serialize, serde::Deserialize))]
+pub struct TraversalCandidate {
+    /// The available traversal mode.
+    pub kind: TraversalKind,
+    /// The world-space position of the ledge contact.
+    pub ledge_position: Vec3,
+    /// The world-space outward normal of the ledge wall.
+    pub wall_normal: Dir3,
+}
+
 /// Properties computed during movement useful for gameplay systems.
 ///
 /// Note this only includes results that are "transient" for a frame (or in
@@ -489,6 +566,8 @@ pub struct CharacterControllerOutput {
     ///
     /// This is [`None`] if a mantle is not in progress.
     pub mantle: Option<MantleOutput>,
+    /// The ledge traversal available if traversal input were pressed.
+    pub traversal_candidate: Option<TraversalCandidate>,
     /// The entities this character is touching.
     pub touching_entities: Vec<TouchingEntity>,
 }
@@ -505,8 +584,8 @@ pub struct MantleOutput {
     pub wall_normal: Dir3,
     /// The position of the ledge on the wall.
     pub ledge_position: Vec3,
-    /// The wall that is being mantled.
-    pub wall_entity: Entity,
+    /// The collider that supplied the top ledge contact.
+    pub ledge_entity: Entity,
 }
 
 /// Data related to a hit during [`MoveAndSlide::move_and_slide`].

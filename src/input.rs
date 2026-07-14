@@ -29,7 +29,7 @@ impl Plugin for AhoyInputPlugin {
                     .run_if(did_fixed_timestep_run_this_frame)
                     .in_set(RunFixedMainLoopSystems::AfterFixedMainLoop),
             )
-            .add_systems(PreUpdate, tick_timers.in_set(EnhancedInputSystems::Update));
+            .add_systems(FixedLast, tick_timers.after(AhoySystems::MoveCharacters));
 
         #[cfg(feature = "pickup")]
         app.add_observer(apply_drop)
@@ -117,6 +117,7 @@ pub struct AccumulatedInput {
     pub craned: Option<Stopwatch>,
     pub mantled: Option<Stopwatch>,
     pub climbdown: Option<Stopwatch>,
+    pub traverse_held: bool,
 }
 
 fn apply_movement(
@@ -249,11 +250,12 @@ fn clear_accumulated_input(mut accumulated_inputs: Query<&mut AccumulatedInput>)
             mantled: accumulated_input.mantled.clone(),
             crouched: default(),
             climbdown: accumulated_input.climbdown.clone(),
+            traverse_held: accumulated_input.traverse_held,
         }
     }
 }
 
-fn tick_timers(mut inputs: Query<&mut AccumulatedInput>, time: Res<Time>) {
+fn tick_timers(mut inputs: Query<&mut AccumulatedInput>, time: Res<Time<Fixed>>) {
     for mut input in inputs.iter_mut() {
         if let Some(jumped) = input.jumped.as_mut() {
             jumped.tick(time.delta());

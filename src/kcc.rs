@@ -14,7 +14,8 @@ use tracing::{error, warn};
 
 use crate::{
     CharacterControllerDerivedProps, CharacterControllerOutput, CharacterControllerState,
-    CharacterLook, MantleOutput, MantleState, input::AccumulatedInput, prelude::*,
+    CharacterLook, CraneState, MantleOutput, MantleState, TraversalCandidate, TraversalKind,
+    TraversalProbe, input::AccumulatedInput, prelude::*,
 };
 
 pub struct AhoyKccPlugin {
@@ -128,6 +129,7 @@ struct Ctx {
     water: Read<WaterState>,
     look: Option<Read<CharacterLook>>,
     colliders: Read<RigidBodyColliders>,
+    traversal_probe: Has<TraversalProbe>,
 }
 
 impl CtxItem<'_, '_> {
@@ -162,14 +164,17 @@ struct ColliderComponents {
 #[derive(QueryData)]
 #[query_data(mutable, derive(Debug))]
 struct RigidBodyComponents {
+    body_type: Read<RigidBody>,
     lin_vel: Option<Read<LinearVelocity>>,
     ang_vel: Option<Read<AngularVelocity>>,
     com: Option<Read<ComputedCenterOfMass>>,
     pos: Read<Position>,
     rot: Read<Rotation>,
     friction: Option<Read<Friction>>,
+    colliders: Option<Read<RigidBodyColliders>>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_kcc(
     // Only drive KCCs whose derived colliders have been populated by
     // `setup_collider`. Without this, a just-hydrated character (or a predicted
@@ -206,11 +211,13 @@ fn run_kcc(
         let original_transform = transform;
 
         ctx.output.mantle = None;
+        ctx.output.traversal_candidate = None;
         ctx.output.touching_entities.clear();
         ctx.state.last_ground.tick(time.delta());
         ctx.state.last_tac.tick(time.delta());
         ctx.state.last_step_up.tick(time.delta());
         ctx.state.last_step_down.tick(time.delta());
+        ctx.state.last_traversal.tick(time.delta());
 
         depenetrate_character(&move_and_slide, &mut ctx, &mut transform);
         update_grounded(
@@ -223,6 +230,7 @@ fn run_kcc(
         );
 
         handle_crouching(&move_and_slide, &waters, &mut ctx, &mut transform);
+        cancel_mantle_on_crouch(&mut ctx);
 
         if ctx.water.level <= WaterLevel::Feet {
             // here we'd handle things like spectator, dead, noclip, etc.
@@ -236,6 +244,13 @@ fn run_kcc(
 
         let wish_velocity = calculate_wish_velocity(&ctx);
         let wish_velocity_3d = calculate_3d_wish_velocity(&ctx);
+        update_traversal_candidate(
+            wish_velocity,
+            &time,
+            &move_and_slide,
+            &mut ctx,
+            &mut transform,
+        );
         update_crane_state(
             wish_velocity,
             &time,
@@ -250,14 +265,8 @@ fn run_kcc(
             &mut ctx,
             &mut transform,
         );
-        if ctx.state.crane_height_left.is_some() {
-            handle_crane_movement(
-                wish_velocity,
-                &time,
-                &move_and_slide,
-                &mut ctx,
-                &mut transform,
-            );
+        if ctx.state.crane.is_some() {
+            handle_crane_movement(&time, &move_and_slide, &mut ctx, &mut transform);
         } else if ctx.state.mantle.is_some() {
             handle_jump(
                 wish_velocity,
@@ -269,7 +278,6 @@ fn run_kcc(
                 &mut transform,
             );
             handle_mantle_movement(
-                wish_velocity_3d,
                 &time,
                 &move_and_slide,
                 &colliders,
@@ -337,6 +345,9 @@ fn run_kcc(
             &mut ctx,
             &mut transform,
         );
+        if ctx.state.mantle.is_none() {
+            ctx.output.mantle = None;
+        }
         if was_grounded {
             handle_climbdown(
                 wish_velocity,
@@ -430,17 +441,28 @@ fn ground_accelerate(wish_velocity: Vec3, acceleration_hz: f32, time: &Time, ctx
     let Ok((wish_dir, wish_speed)) = Dir3::new_and_length(wish_velocity) else {
         return;
     };
-    let current_speed = ctx.velocity.dot(*wish_dir);
-    let add_speed = wish_speed - current_speed;
-
-    if add_speed <= 0.0 {
-        return;
-    }
-
-    let accel_speed = wish_speed * acceleration_hz * time.delta_secs();
-    let accel_speed = f32::min(accel_speed, add_speed);
-
+    let accel_speed = acceleration_delta(
+        wish_speed,
+        ctx.velocity.dot(*wish_dir),
+        ctx.cfg.speed,
+        acceleration_hz,
+        time.delta_secs(),
+    );
     ctx.velocity.0 += accel_speed * wish_dir;
+}
+
+fn acceleration_delta(
+    target_speed: f32,
+    current_speed: f32,
+    standing_speed: f32,
+    acceleration_hz: f32,
+    delta_secs: f32,
+) -> f32 {
+    let add_speed = target_speed - current_speed;
+    if add_speed <= 0.0 {
+        return 0.0;
+    }
+    (standing_speed * acceleration_hz * delta_secs).min(add_speed)
 }
 
 fn air_move(
@@ -462,18 +484,13 @@ fn air_accelerate(wish_velocity: Vec3, acceleration_hz: f32, time: &Time, ctx: &
     let Ok((wish_dir, wish_speed)) = Dir3::new_and_length(wish_velocity) else {
         return;
     };
-    let wishspd = f32::min(wish_speed, ctx.cfg.max_air_wish_speed);
-    let current_speed = ctx.velocity.dot(*wish_dir);
-
-    let add_speed = wishspd - current_speed;
-
-    if add_speed <= 0.0 {
-        return;
-    }
-
-    let accel_speed = wish_speed * acceleration_hz * time.delta_secs();
-    let accel_speed = f32::min(accel_speed, add_speed);
-
+    let accel_speed = acceleration_delta(
+        wish_speed.min(ctx.cfg.max_air_wish_speed),
+        ctx.velocity.dot(*wish_dir),
+        ctx.cfg.speed,
+        acceleration_hz,
+        time.delta_secs(),
+    );
     ctx.velocity.0 += accel_speed * wish_dir;
 }
 
@@ -507,16 +524,13 @@ fn water_accelerate(wish_velocity: Vec3, acceleration_hz: f32, time: &Time, ctx:
     let Ok((wish_dir, wish_speed)) = Dir3::new_and_length(wish_velocity) else {
         return;
     };
-    let current_speed = ctx.velocity.dot(*wish_dir);
-    let add_speed = wish_speed - current_speed;
-
-    if add_speed <= 0.0 {
-        return;
-    }
-
-    let accel_speed = wish_speed * acceleration_hz * time.delta_secs();
-    let accel_speed = f32::min(accel_speed, add_speed);
-
+    let accel_speed = acceleration_delta(
+        wish_speed,
+        ctx.velocity.dot(*wish_dir),
+        ctx.cfg.speed * ctx.cfg.water_slowdown,
+        acceleration_hz,
+        time.delta_secs(),
+    );
     ctx.velocity.0 += accel_speed * wish_dir;
 }
 
@@ -597,89 +611,91 @@ fn step_move(
 }
 
 fn handle_crane_movement(
-    wish_velocity: Vec3,
     time: &Time,
     move_and_slide: &MoveAndSlide,
     ctx: &mut CtxItem,
     transform: &mut Transform,
 ) {
-    let Some(crane_height) = ctx.state.crane_height_left else {
-        return;
-    };
-    ctx.velocity.y = 0.0;
-    ground_accelerate(wish_velocity, ctx.cfg.acceleration_hz, time, ctx);
-    ctx.velocity.y = 0.0;
-    ctx.velocity.0 += ctx.state.platform_velocity;
-
-    let Ok((vel_dir, speed)) = Dir3::new_and_length(ctx.velocity.0) else {
-        ctx.state.crane_height_left = None;
-        ctx.velocity.0 -= ctx.state.platform_velocity;
+    let Some(mut crane) = ctx.state.crane.take() else {
         return;
     };
 
-    let wish_dir = if let Ok(wish_dir) = Dir3::new(wish_velocity) {
-        wish_dir
-    } else {
-        vel_dir
-    };
-    ctx.velocity.0 -= ctx.state.platform_velocity;
-    // Check wall
-    let cast_dir = wish_dir;
-    let cast_len = ctx.cfg.min_crane_ledge_space;
-    let Some(wall_hit) = cast_move(cast_dir * cast_len, move_and_slide, ctx, transform) else {
-        // nothing to move onto
-        ctx.state.crane_height_left = None;
-        return;
-    };
-    let wall_normal = vec3(wall_hit.normal1.x, 0.0, wall_hit.normal1.z).normalize_or_zero();
-
-    if (-wall_normal).dot(*wish_dir) < ctx.cfg.min_crane_cos {
-        ctx.state.crane_height_left = None;
-        return;
-    }
-
-    let cast_dir = Vec3::Y;
-    let cast_len = (ctx.cfg.crane_speed * time.delta_secs()).min(crane_height);
-    let top_hit = cast_move(cast_dir * cast_len, move_and_slide, ctx, transform);
-    let travel_dist = top_hit.map(|hit| hit.distance).unwrap_or(cast_len);
-
-    transform.translation += cast_dir * travel_dist;
-    let velocity_stash = ctx.velocity.0;
-    **ctx.velocity = ctx.state.platform_velocity;
-    move_character(time, move_and_slide, ctx, transform);
-    **ctx.velocity = velocity_stash;
-
-    *ctx.state.crane_height_left.as_mut().unwrap() = if top_hit.is_some() {
-        0.0
-    } else {
-        (crane_height - travel_dist).max(0.0)
-    };
-    ctx.state.last_step_up.reset();
-
-    if ctx.state.crane_height_left.unwrap() != 0.0 {
-        let cast_dir = vel_dir;
-        let cast_len = ctx.cfg.min_crane_ledge_space;
-        if cast_move(cast_dir * cast_len, move_and_slide, ctx, transform).is_none() {
-            transform.translation += cast_dir * speed * time.delta_secs();
-            depenetrate_character(move_and_slide, ctx, transform);
-            ctx.state.crane_height_left = None;
+    let wall_before_move = has_crane_wall(crane.direction, move_and_slide, ctx, transform);
+    let mut blocked_above = false;
+    if crane.height_left > 0.0 && wall_before_move {
+        let cast_len = (ctx.cfg.crane_speed * time.delta_secs()).min(crane.height_left);
+        let top_hit = cast_move(Vec3::Y * cast_len, move_and_slide, ctx, transform);
+        let travel_dist = top_hit.map(|hit| hit.distance).unwrap_or(cast_len);
+        transform.translation.y += travel_dist;
+        crane.height_left = (crane.height_left - travel_dist).max(0.0);
+        blocked_above = top_hit.is_some() && crane.height_left > f32::EPSILON;
+        if travel_dist > 0.0 {
+            ctx.state.last_step_up.reset();
         }
+    }
+
+    let moving_onto_ledge = crane.height_left <= f32::EPSILON
+        || !has_crane_wall(crane.direction, move_and_slide, ctx, transform);
+    let relative_velocity = if moving_onto_ledge {
+        let move_speed = if time.delta_secs() > 0.0 {
+            ctx.cfg
+                .speed
+                .min(crane.move_distance_left / time.delta_secs())
+        } else {
+            0.0
+        };
+        *crane.direction * move_speed
+    } else {
+        Vec3::ZERO
+    };
+    let platform_movement = ctx.state.platform_velocity * time.delta_secs();
+    let position_before_move = transform.translation;
+    ctx.velocity.0 = relative_velocity + ctx.state.platform_velocity;
+    move_character(time, move_and_slide, ctx, transform);
+    ctx.velocity.0 -= ctx.state.platform_velocity;
+
+    if blocked_above && !moving_onto_ledge {
+        ctx.velocity.0 = Vec3::ZERO;
+        return;
+    }
+    if !moving_onto_ledge {
+        ctx.state.crane = Some(crane);
         return;
     }
 
-    let cast_dir = vel_dir;
-    let cast_len = ctx.cfg.min_crane_ledge_space;
-    if cast_move(cast_dir * cast_len, move_and_slide, ctx, transform).is_some() {
-        ctx.state.crane_height_left = None;
+    let actual_relative_movement = transform.translation - position_before_move - platform_movement;
+    let progress = actual_relative_movement.dot(*crane.direction).max(0.0);
+    if progress <= 1.0e-5 {
+        ctx.velocity.0 = Vec3::ZERO;
         return;
     }
-    transform.translation += cast_dir * speed * time.delta_secs();
-    depenetrate_character(move_and_slide, ctx, transform);
-    ctx.state.crane_height_left = None;
+    crane.move_distance_left = (crane.move_distance_left - progress).max(0.0);
+    if crane.move_distance_left > f32::EPSILON {
+        ctx.state.crane = Some(crane);
+    }
+}
+
+fn has_crane_wall(
+    direction: Dir3,
+    move_and_slide: &MoveAndSlide,
+    ctx: &CtxItem,
+    transform: &mut Transform,
+) -> bool {
+    let Some(wall_hit) = cast_move(
+        direction * ctx.cfg.min_crane_ledge_space,
+        move_and_slide,
+        ctx,
+        transform,
+    ) else {
+        return false;
+    };
+    let Ok(wall_normal) = Dir3::new(vec3(wall_hit.normal1.x, 0.0, wall_hit.normal1.z)) else {
+        return false;
+    };
+    (-wall_normal).dot(*direction) >= ctx.cfg.min_crane_cos
 }
 
 fn handle_mantle_movement(
-    wish_velocity: Vec3,
     time: &Time,
     move_and_slide: &MoveAndSlide,
     colliders: &Query<ColliderComponents>,
@@ -693,7 +709,7 @@ fn handle_mantle_movement(
 
     ctx.velocity.0 = Vec3::ZERO;
 
-    let Some((_wall_point, wall_normal)) = closest_wall_normal(
+    let Some((wall_entity, _wall_point, wall_normal)) = closest_wall_normal(
         ctx.cfg.max_ledge_grab_distance,
         move_and_slide,
         ctx,
@@ -702,7 +718,7 @@ fn handle_mantle_movement(
         // Stop mantling if there is no wall close enough to us.
         return;
     };
-    let Some(hit) = cast_move(
+    let Some(wall_hit) = cast_move(
         -wall_normal * ctx.cfg.max_ledge_grab_distance,
         move_and_slide,
         ctx,
@@ -712,63 +728,175 @@ fn handle_mantle_movement(
         return;
     };
 
+    let Ok(platform) = colliders.get(mantle_state.ledge_entity) else {
+        return;
+    };
+    let ledge_body = platform.body.body;
+    if [wall_entity, wall_hit.entity]
+        .into_iter()
+        .any(|entity| !is_compatible_mantle_surface(ledge_body, entity, colliders, rigid_bodies))
     {
-        let mantle_output = ctx.output.mantle.insert(MantleOutput {
-            wall_normal,
-            ledge_position: hit.point1,
-            wall_entity: hit.entity,
-        });
-        if let Ok(platform) = colliders.get(mantle_output.wall_entity) {
-            calculate_platform_movement(
-                mantle_output.ledge_position,
-                &platform,
-                rigid_bodies,
-                time,
-                ctx,
-                transform,
-            );
-        }
+        return;
     }
-
-    let climb_dir = Vec3::Y;
-    let wish_y = calc_climb_factor(ctx, wish_velocity);
-
-    let mut climb_dist =
-        (ctx.cfg.mantle_speed * time.delta_secs() * wish_y).min(mantle_state.height_left);
-    if mantle_state.height_left - climb_dist
-        > ctx.cfg.mantle_height - ctx.cfg.min_ledge_grab_space.size().y
+    let mut attachment_filter = ctx.cfg.filter.clone();
+    if let Ok(ledge_rigid_body) = rigid_bodies.get(ledge_body)
+        && let Some(ledge_colliders) = ledge_rigid_body.colliders
     {
-        climb_dist = mantle_state.height_left - ctx.cfg.mantle_height
-            + ctx.cfg.min_ledge_grab_space.size().y;
+        attachment_filter.excluded_entities.extend(ledge_colliders);
     }
+    attachment_filter.excluded_entities.extend([
+        mantle_state.ledge_entity,
+        wall_entity,
+        wall_hit.entity,
+    ]);
+    mantle_state.wall_normal = wall_normal;
+    let (ledge_movement, platform_angular_velocity) =
+        platform_point_movement(mantle_state.ledge_position, &platform, rigid_bodies, time);
+    let platform_rotation = Quat::from_scaled_axis(platform_angular_velocity * time.delta_secs());
+    let (mut required_attachment_movement, mut ledge_attachment_movement) =
+        advance_mantle_attachment(
+            transform.translation,
+            &mut mantle_state.ledge_position,
+            &mut mantle_state.body_offset_from_ledge,
+            ledge_movement,
+            platform_rotation,
+        );
+    mantle_state.wall_normal = Dir3::new(platform_rotation * *mantle_state.wall_normal)
+        .unwrap_or(mantle_state.wall_normal);
+    let Some(wall_support_distance) = collider_support_distance(
+        ctx.derived.collider(&ctx.state),
+        transform.rotation,
+        -mantle_state.wall_normal,
+    ) else {
+        return;
+    };
+    let wall_distance = wall_support_distance + ctx.cfg.move_and_slide.skin_width;
+    let clearance_correction = *mantle_state.wall_normal
+        * (wall_distance
+            - mantle_state
+                .body_offset_from_ledge
+                .dot(*mantle_state.wall_normal));
+    mantle_state.body_offset_from_ledge += clearance_correction;
+    required_attachment_movement += clearance_correction;
+    ledge_attachment_movement += clearance_correction;
+    let attachment_velocity = ledge_attachment_movement / time.delta_secs();
+    if mantle_state.attachment_velocity.is_some_and(|previous| {
+        exceeds_mantle_acceleration(
+            previous,
+            attachment_velocity,
+            time.delta_secs(),
+            ctx.cfg.max_mantle_acceleration,
+        )
+    }) {
+        ctx.state.platform_velocity = Vec3::ZERO;
+        return;
+    }
+    mantle_state.attachment_velocity = Some(attachment_velocity);
+    ctx.state.platform_velocity = required_attachment_movement / time.delta_secs();
+    ctx.state.platform_angular_velocity = platform_angular_velocity;
+    ctx.output.mantle = Some(MantleOutput {
+        wall_normal: mantle_state.wall_normal,
+        ledge_position: mantle_state.ledge_position,
+        ledge_entity: mantle_state.ledge_entity,
+    });
 
-    let top_hit = cast_move(climb_dir * climb_dist, move_and_slide, ctx, transform);
-    let travel_dist =
-        top_hit.map(|hit| hit.distance).unwrap_or(climb_dist.abs()) * climb_dist.signum();
+    let position_before_move = transform.translation;
 
-    ctx.velocity.0 = climb_dir * travel_dist / time.delta_secs() + ctx.state.platform_velocity;
-    move_character(time, move_and_slide, ctx, transform);
+    ctx.velocity.0 = ctx.state.platform_velocity;
+    move_character_with_filter(time, move_and_slide, &attachment_filter, ctx, transform);
     ctx.velocity.0 -= ctx.state.platform_velocity;
 
-    mantle_state.height_left -= travel_dist;
-    if climb_dist > 0.0 {
-        ctx.state.last_step_up.reset();
-    } else {
-        ctx.state.last_step_down.reset();
+    let actual_movement = transform.translation - position_before_move;
+    let follow_tolerance = ctx.cfg.move_and_slide.skin_width * 2.0 + 1.0e-4;
+    mantle_state.attachment_follow_error =
+        attachment_follow_error(actual_movement, required_attachment_movement);
+    if mantle_state.attachment_follow_error > follow_tolerance {
+        ctx.velocity.0 = Vec3::ZERO;
+        ctx.state.platform_velocity = Vec3::ZERO;
+        return;
     }
+
     ctx.state.mantle = Some(mantle_state);
 }
 
-fn calc_climb_factor(ctx: &CtxItem, wish_velocity: Vec3) -> f32 {
-    // TODO: maybe do something smarter?
-    if wish_velocity.length_squared() < 0.01 {
-        return 0.0;
+fn is_compatible_mantle_surface(
+    ledge_body: Entity,
+    surface_entity: Entity,
+    colliders: &Query<ColliderComponents>,
+    rigid_bodies: &Query<RigidBodyComponents, Without<CharacterController>>,
+) -> bool {
+    let Ok(surface) = colliders.get(surface_entity) else {
+        return false;
+    };
+    let surface_body = surface.body.body;
+    if surface_body == ledge_body {
+        return true;
     }
-    // positive when looking at the wall or above it, negative when looking down
-    let movement = ctx.input.last_movement.unwrap_or_default().y;
-    let cos = (forward(ctx.state.orientation) * movement.abs()).y;
-    let factor = ((cos + ctx.cfg.climb_reverse_sin) * ctx.cfg.climb_sensitivity).clamp(-1.0, 1.0);
-    if movement < 0.0 { -factor } else { factor }
+    let (Ok(ledge), Ok(surface)) = (rigid_bodies.get(ledge_body), rigid_bodies.get(surface_body))
+    else {
+        return false;
+    };
+    mantle_surface_bodies_are_compatible(
+        ledge_body,
+        surface_body,
+        *ledge.body_type,
+        *surface.body_type,
+    )
+}
+
+fn mantle_surface_bodies_are_compatible(
+    ledge_body: Entity,
+    surface_body: Entity,
+    ledge_body_type: RigidBody,
+    surface_body_type: RigidBody,
+) -> bool {
+    ledge_body == surface_body
+        || matches!(
+            (ledge_body_type, surface_body_type),
+            (RigidBody::Static, RigidBody::Static)
+        )
+}
+
+fn exceeds_mantle_acceleration(
+    previous_velocity: Vec3,
+    current_velocity: Vec3,
+    delta_secs: f32,
+    maximum: f32,
+) -> bool {
+    if !previous_velocity.is_finite()
+        || !current_velocity.is_finite()
+        || !delta_secs.is_finite()
+        || delta_secs <= 0.0
+        || !maximum.is_finite()
+        || maximum < 0.0
+    {
+        return true;
+    }
+    ((current_velocity - previous_velocity) / delta_secs).length() > maximum
+}
+
+fn advance_mantle_attachment(
+    body_position: Vec3,
+    ledge_position: &mut Vec3,
+    body_offset_from_ledge: &mut Vec3,
+    ledge_movement: Vec3,
+    platform_rotation: Quat,
+) -> (Vec3, Vec3) {
+    let previous_body_target = *ledge_position + *body_offset_from_ledge;
+    *ledge_position += ledge_movement;
+    *body_offset_from_ledge = platform_rotation * *body_offset_from_ledge;
+    let body_target = *ledge_position + *body_offset_from_ledge;
+    (
+        body_target - body_position,
+        body_target - previous_body_target,
+    )
+}
+
+fn attachment_follow_error(actual_movement: Vec3, required_movement: Vec3) -> f32 {
+    if !actual_movement.is_finite() || !required_movement.is_finite() {
+        return f32::INFINITY;
+    }
+    (required_movement - actual_movement).length()
 }
 
 fn update_crane_state(
@@ -778,17 +906,35 @@ fn update_crane_state(
     ctx: &mut CtxItem,
     transform: &mut Transform,
 ) {
+    if ctx.state.crane.is_some() {
+        return;
+    }
     let Some(crane_time) = ctx.input.craned.clone() else {
         return;
     };
-    if crane_time.elapsed() > ctx.cfg.crane_input_buffer {
+    if crane_time.elapsed() > ctx.cfg.crane_input_buffer
+        || !can_start_traversal(ctx.cfg, &ctx.state)
+    {
         return;
     }
 
-    let Some(crane_height) =
-        available_crane_height(wish_velocity, time, move_and_slide, ctx, transform)
-    else {
-        ctx.state.crane_height_left = None;
+    let mantle_wish_velocity = ctx
+        .state
+        .mantle
+        .as_ref()
+        .and_then(|mantle| mantle_crane_wish_velocity(mantle.wall_normal, ctx.cfg.speed));
+    let crane_wish_velocity = mantle_wish_velocity.unwrap_or_else(|| {
+        traversal_wish_velocity(wish_velocity, ctx.state.orientation, ctx.cfg.speed)
+    });
+    let reach = crane_reach_for_state(&ctx.state);
+    let Some(ledge) = available_crane_height(
+        crane_wish_velocity,
+        reach,
+        time,
+        move_and_slide,
+        ctx,
+        transform,
+    ) else {
         return;
     };
 
@@ -800,21 +946,64 @@ fn update_crane_state(
     ctx.input.tac = None;
 
     ctx.state.mantle = None;
-    ctx.state.crane_height_left = Some(crane_height);
+    ctx.state.crane = Some(CraneState {
+        height_left: ledge.height,
+        move_distance_left: ledge.move_distance,
+        direction: -ledge.wall_normal,
+    });
+    ctx.state.last_traversal.reset();
+    ctx.output.traversal_candidate = None;
+}
+
+fn mantle_crane_wish_velocity(wall_normal: Dir3, speed: f32) -> Option<Vec3> {
+    let toward_wall = Vec3::new(-wall_normal.x, 0.0, -wall_normal.z).try_normalize()?;
+    Some(toward_wall * speed)
+}
+
+fn traversal_wish_velocity(wish_velocity: Vec3, orientation: Quat, speed: f32) -> Vec3 {
+    if wish_velocity.length_squared() > f32::EPSILON {
+        return wish_velocity;
+    }
+    let facing = forward(orientation);
+    Vec3::new(facing.x, 0.0, facing.z).normalize_or_zero() * speed
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct AvailableLedge {
+    height: f32,
+    move_distance: f32,
+    position: Vec3,
+    wall_normal: Dir3,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct LedgeCastConfig {
+    min_depth: f32,
+    min_cos: f32,
+    max_height: f32,
 }
 
 fn available_crane_height(
     wish_velocity: Vec3,
+    reach: CraneReach,
     time: &Time,
     move_and_slide: &MoveAndSlide,
     ctx: &mut CtxItem,
     transform: &mut Transform,
-) -> Option<f32> {
+) -> Option<AvailableLedge> {
     available_ledge_height(
         wish_velocity,
-        ctx.cfg.min_crane_ledge_space,
-        ctx.cfg.min_crane_cos,
-        ctx.cfg.crane_height,
+        LedgeCastConfig {
+            min_depth: ctx.cfg.min_crane_ledge_space,
+            min_cos: ctx.cfg.min_crane_cos,
+            max_height: crane_height(
+                ctx.cfg,
+                reach,
+                &ctx.state,
+                ctx.derived
+                    .standing_body_height(ctx.cfg.move_and_slide.skin_width),
+            ),
+        },
         time,
         move_and_slide,
         ctx,
@@ -824,14 +1013,12 @@ fn available_crane_height(
 
 fn available_ledge_height(
     wish_velocity: Vec3,
-    min_depth: f32,
-    min_cos: f32,
-    max_height: f32,
+    cast: LedgeCastConfig,
     time: &Time,
     move_and_slide: &MoveAndSlide,
     ctx: &mut CtxItem,
     transform: &mut Transform,
-) -> Option<f32> {
+) -> Option<AvailableLedge> {
     let original_position = transform.translation;
     let original_velocity = ctx.velocity.0;
 
@@ -851,22 +1038,43 @@ fn available_ledge_height(
 
     // Check wall
     let cast_dir = wish_dir;
-    let cast_len = min_depth;
+    let cast_len = cast.min_depth;
     let Some(wall_hit) = cast_move(cast_dir * cast_len, move_and_slide, ctx, transform) else {
         // nothing to move onto
         ctx.velocity.0 = original_velocity;
         return None;
     };
-    let wall_normal = vec3(wall_hit.normal1.x, 0.0, wall_hit.normal1.z).normalize_or_zero();
-
-    if (-wall_normal).dot(*wish_dir) < min_cos {
+    if wall_hit.normal1.y.abs() >= ctx.cfg.min_walk_cos {
         ctx.velocity.0 = original_velocity;
         return None;
     }
+    let Ok(wall_normal) = Dir3::new(vec3(wall_hit.normal1.x, 0.0, wall_hit.normal1.z)) else {
+        ctx.velocity.0 = original_velocity;
+        return None;
+    };
+
+    let move_direction = -wall_normal;
+    let alignment = move_direction.dot(*wish_dir);
+    if alignment < cast.min_cos {
+        ctx.velocity.0 = original_velocity;
+        return None;
+    }
+    let Some(support_distance) = collider_support_distance(
+        ctx.derived.collider(&ctx.state),
+        transform.rotation,
+        move_direction,
+    ) else {
+        ctx.velocity.0 = original_velocity;
+        return None;
+    };
+    let move_distance = wall_hit.distance * alignment
+        + support_distance
+        + ctx.cfg.move_and_slide.skin_width
+        + cast.min_depth;
 
     // step up
     let cast_dir = Dir3::Y;
-    let cast_len = max_height;
+    let cast_len = cast.max_height;
 
     let hit = cast_move(cast_dir * cast_len, move_and_slide, ctx, transform);
 
@@ -875,7 +1083,7 @@ fn available_ledge_height(
 
     // Move onto ledge (penetration explicitly allowed since the ledge can be below
     // a wall)
-    transform.translation += -wall_normal * min_depth;
+    transform.translation += move_direction * move_distance;
 
     // Move down
     let cast_dir = Dir3::NEG_Y;
@@ -898,15 +1106,14 @@ fn available_ledge_height(
     // check the full climb
 
     // make sure we have enough space to land
-    let cast_dir = -wall_normal;
-    let cast_len = min_depth;
+    let cast_dir = move_direction;
+    let cast_len = move_distance;
     if cast_move(cast_dir * cast_len, move_and_slide, ctx, transform).is_some() {
         transform.translation = original_position;
         ctx.velocity.0 = original_velocity;
         return None;
     };
     transform.translation += cast_dir * cast_len;
-    let ledge_pos = transform.translation;
 
     let cast_dir = Dir3::NEG_Y;
     let cast_len = ledge_height;
@@ -921,18 +1128,60 @@ fn available_ledge_height(
     if hit.normal1.y < ctx.cfg.min_walk_cos {
         return None;
     }
+    let ledge_position = mantle_ledge_position(wall_hit.point1, wall_normal, hit.point1)?;
 
-    // If we can get to the end pos without any hits, this is just a regular old
-    // slope on the ground.
-    let end_pos = ledge_pos + cast_dir * hit.distance;
-    cast_move(
-        end_pos - transform.translation,
+    Some(AvailableLedge {
+        height: ledge_height,
+        move_distance,
+        position: ledge_position,
+        wall_normal,
+    })
+}
+
+fn update_traversal_candidate(
+    wish_velocity: Vec3,
+    time: &Time,
+    move_and_slide: &MoveAndSlide,
+    ctx: &mut CtxItem,
+    transform: &mut Transform,
+) {
+    if !ctx.traversal_probe
+        || ctx.input.crouched
+        || !can_start_traversal(ctx.cfg, &ctx.state)
+        || ctx.state.crane.is_some()
+        || ctx.state.mantle.is_some()
+    {
+        return;
+    }
+
+    let probe_wish_velocity =
+        traversal_wish_velocity(wish_velocity, ctx.state.orientation, ctx.cfg.speed);
+    let crane_reach = crane_reach_for_state(&ctx.state);
+    if let Some(ledge) = available_crane_height(
+        probe_wish_velocity,
+        crane_reach,
+        time,
         move_and_slide,
         ctx,
         transform,
-    )?;
+    ) {
+        ctx.output.traversal_candidate = Some(TraversalCandidate {
+            kind: TraversalKind::Crane,
+            ledge_position: ledge.position,
+            wall_normal: ledge.wall_normal,
+        });
+        return;
+    }
 
-    Some(ledge_height)
+    if let Some((_, mantle)) =
+        available_mantle_height(probe_wish_velocity, time, move_and_slide, ctx, transform)
+    {
+        ctx.output.traversal_candidate = Some(TraversalCandidate {
+            kind: TraversalKind::Mantle,
+            ledge_position: mantle.ledge_position,
+            wall_normal: mantle.wall_normal,
+        });
+    }
 }
 
 fn update_mantle_state(
@@ -942,7 +1191,7 @@ fn update_mantle_state(
     ctx: &mut CtxItem,
     transform: &mut Transform,
 ) {
-    if ctx.state.crane_height_left.is_some() {
+    if ctx.state.crane.is_some() {
         ctx.state.mantle = None;
         return;
     }
@@ -953,7 +1202,9 @@ fn update_mantle_state(
     let Some(mantle_time) = ctx.input.mantled.clone() else {
         return;
     };
-    if mantle_time.elapsed() > ctx.cfg.mantle_input_buffer {
+    if mantle_time.elapsed() > ctx.cfg.mantle_input_buffer
+        || !can_start_traversal(ctx.cfg, &ctx.state)
+    {
         return;
     }
 
@@ -970,7 +1221,9 @@ fn update_mantle_state(
     ctx.input.jumped = None;
 
     ctx.state.mantle = Some(mantle_state);
+    ctx.state.last_traversal.reset();
     ctx.output.mantle = Some(mantle_output);
+    ctx.output.traversal_candidate = None;
 }
 
 fn available_mantle_height(
@@ -1009,6 +1262,15 @@ fn available_mantle_height(
     };
     let wall_normal = Dir3::new_unchecked(wall_hit.normal1);
 
+    if !is_facing_mantle(
+        transform.rotation,
+        wall_normal,
+        ctx.cfg.min_mantle_facing_cos,
+    ) {
+        ctx.velocity.0 = original_velocity;
+        return None;
+    }
+
     if (-wall_normal).dot(*wish_dir) < ctx.cfg.min_mantle_cos {
         ctx.velocity.0 = original_velocity;
         return None;
@@ -1020,16 +1282,26 @@ fn available_mantle_height(
 
     // step up
     let cast_dir = Dir3::Y;
-    let cast_len = ctx.cfg.mantle_height;
+    let cast_len = mantle_cast_height(ctx.cfg, ctx.state.grounded.is_some());
 
     let up_dist = cast_move_hands(cast_dir * cast_len, move_and_slide, ctx, transform)
         .map(|hit| hit.distance)
         .unwrap_or(cast_len);
     transform.translation += cast_dir * up_dist;
 
-    let radius = ctx.derived.radius(&ctx.state);
-    let hand_to_wall_dist =
-        radius + ctx.cfg.move_and_slide.skin_width + ctx.cfg.min_ledge_grab_space.half_size.z;
+    let Some(body_support_distance) = collider_support_distance(
+        ctx.derived.collider(&ctx.state),
+        transform.rotation,
+        -wall_normal,
+    ) else {
+        transform.translation = original_position;
+        ctx.velocity.0 = original_velocity;
+        return None;
+    };
+    let body_to_wall_dist = body_support_distance + ctx.cfg.move_and_slide.skin_width;
+    let ledge_probe_depth =
+        ctx.cfg.min_mantle_ledge_space + ctx.cfg.min_ledge_grab_space.half_size.z;
+    let hand_to_wall_dist = body_to_wall_dist + ledge_probe_depth;
     // Move onto ledge (penetration explicitly allowed since the ledge can be below
     // a wall)
     transform.translation += -wall_normal * hand_to_wall_dist;
@@ -1073,29 +1345,151 @@ fn available_mantle_height(
     transform.translation = original_position;
     ctx.velocity.0 = original_velocity;
 
+    if !is_above_crane_reach(
+        ledge_height,
+        ctx.cfg,
+        ctx.derived
+            .standing_body_height(ctx.cfg.move_and_slide.skin_width),
+        ctx.state.grounded.is_some(),
+    ) {
+        return None;
+    }
+
     // If this doesn't hit, our mantle was actually going through geometry. Bail.
     let hit = hit?;
     if hit.normal1.y < ctx.cfg.min_walk_cos {
         return None;
     }
 
-    let kcc_height = ctx.derived.pos_to_head_dist(&ctx.state);
-    let mantle_height = ledge_height - kcc_height + ctx.cfg.climb_pull_up_height;
-
-    if mantle_height < 0.0 {
-        return None;
-    }
+    let ledge_position = mantle_ledge_position(wall_hit.point1, wall_normal, hit.point1)?;
+    let body_offset_from_ledge =
+        mantle_body_offset(wall_normal, body_to_wall_dist, ctx.cfg.mantle_body_offset_y)?;
 
     Some((
         MantleState {
-            height_left: mantle_height,
+            ledge_position,
+            body_offset_from_ledge,
+            ledge_entity: hit.entity,
+            wall_normal,
+            look_yaw_offset: 0.0,
+            attachment_velocity: None,
+            attachment_follow_error: 0.0,
         },
         MantleOutput {
             wall_normal,
-            ledge_position: hit.point1,
-            wall_entity: hit.entity,
+            ledge_position,
+            ledge_entity: hit.entity,
         },
     ))
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CraneReach {
+    Full,
+    ArmBase,
+    Mantle,
+}
+
+fn crane_reach_for_state(state: &CharacterControllerState) -> CraneReach {
+    if state.mantle.is_some() {
+        CraneReach::Mantle
+    } else if state.grounded.is_some() {
+        CraneReach::Full
+    } else {
+        CraneReach::ArmBase
+    }
+}
+
+fn crane_height(
+    controller: &CharacterController,
+    reach: CraneReach,
+    state: &CharacterControllerState,
+    standing_body_height: f32,
+) -> f32 {
+    match reach {
+        CraneReach::Full => controller.grounded_crane_height,
+        CraneReach::ArmBase => controller.airborne_crane_height,
+        CraneReach::Mantle => {
+            state
+                .mantle
+                .as_ref()
+                .map_or(controller.grounded_crane_height, |mantle| {
+                    standing_body_height - mantle.body_offset_from_ledge.y
+                        + controller.ground_distance
+                })
+        }
+    }
+}
+
+fn crane_reach_in_mantle_frame(
+    controller: &CharacterController,
+    standing_body_height: f32,
+    is_grounded: bool,
+) -> f32 {
+    let crane_height = if is_grounded {
+        controller.grounded_crane_height
+    } else {
+        controller.airborne_crane_height
+    };
+    crane_height - standing_body_height
+        + controller.min_ledge_grab_space.half_size.y
+        + controller.move_and_slide.skin_width
+}
+
+fn is_above_crane_reach(
+    ledge_height: f32,
+    controller: &CharacterController,
+    standing_body_height: f32,
+    is_grounded: bool,
+) -> bool {
+    ledge_height > crane_reach_in_mantle_frame(controller, standing_body_height, is_grounded)
+}
+
+fn mantle_cast_height(controller: &CharacterController, is_grounded: bool) -> f32 {
+    controller.mantle_height
+        + if is_grounded {
+            controller.jump_height
+        } else {
+            0.0
+        }
+}
+
+fn mantle_ledge_position(
+    wall_position: Vec3,
+    wall_normal: Dir3,
+    top_position: Vec3,
+) -> Option<Vec3> {
+    let ledge_position =
+        top_position - *wall_normal * (top_position - wall_position).dot(*wall_normal);
+    ledge_position.is_finite().then_some(ledge_position)
+}
+
+fn collider_support_distance(collider: &Collider, rotation: Quat, direction: Dir3) -> Option<f32> {
+    let local_direction = rotation.inverse() * *direction;
+    let shape = collider.shape_scaled();
+    let distance = if let Some(compound) = shape.as_compound() {
+        compound.shapes().iter().try_fold(
+            f32::NEG_INFINITY,
+            |maximum, (child_transform, child_shape)| {
+                let support = child_shape.as_support_map()?;
+                let point = support.support_point(child_transform, local_direction);
+                Some(maximum.max(point.dot(local_direction)))
+            },
+        )?
+    } else {
+        let support = shape.as_support_map()?;
+        support
+            .local_support_point(local_direction)
+            .dot(local_direction)
+    };
+    distance.is_finite().then_some(distance)
+}
+
+fn mantle_body_offset(wall_normal: Dir3, wall_distance: f32, vertical_offset: f32) -> Option<Vec3> {
+    let wall_normal = Vec3::new(wall_normal.x, 0.0, wall_normal.z).try_normalize()?;
+    let mut offset = wall_normal * wall_distance;
+    offset.y = vertical_offset;
+    offset.is_finite().then_some(offset)
 }
 
 fn handle_climbdown(
@@ -1117,12 +1511,14 @@ fn handle_climbdown(
     let Some(climbdown_time) = ctx.input.climbdown.clone() else {
         return;
     };
-    if climbdown_time.elapsed() > ctx.cfg.mantle_input_buffer {
+    if climbdown_time.elapsed() > ctx.cfg.climbdown_input_buffer
+        || !can_start_traversal(ctx.cfg, &ctx.state)
+    {
         return;
     }
     // step down
     let cast_dir = Dir3::NEG_Y;
-    let cast_len = ctx.cfg.crane_height;
+    let cast_len = ctx.cfg.grounded_crane_height;
     if cast_move(cast_dir * cast_len, move_and_slide, ctx, transform).is_some() {
         return;
     };
@@ -1142,12 +1538,29 @@ fn handle_climbdown(
     ctx.input.climbdown = None;
 
     ctx.state.mantle = Some(mantle_state);
+    ctx.state.last_traversal.reset();
     ctx.output.mantle = Some(mantle_output);
+    ctx.output.traversal_candidate = None;
+}
+
+fn can_start_traversal(controller: &CharacterController, state: &CharacterControllerState) -> bool {
+    state.last_traversal.elapsed() >= controller.traversal_cooldown
 }
 
 fn move_character(
     time: &Time,
     move_and_slide: &MoveAndSlide,
+    ctx: &mut CtxItem,
+    transform: &mut Transform,
+) {
+    let filter = ctx.cfg.filter.clone();
+    move_character_with_filter(time, move_and_slide, &filter, ctx, transform);
+}
+
+fn move_character_with_filter(
+    time: &Time,
+    move_and_slide: &MoveAndSlide,
+    filter: &SpatialQueryFilter,
     ctx: &mut CtxItem,
     transform: &mut Transform,
 ) {
@@ -1163,7 +1576,7 @@ fn move_character(
         ctx.velocity.0,
         time.delta(),
         &config,
-        &ctx.cfg.filter,
+        filter,
         |hit| {
             ctx.output.touching_entities.push(hit.into());
             MoveAndSlideHitResponse::Accept
@@ -1213,24 +1626,25 @@ fn closest_wall_normal(
     move_and_slide: &MoveAndSlide,
     ctx: &CtxItem,
     transform: &mut Transform,
-) -> Option<(Vec3, Dir3)> {
-    let mut closest_wall: Option<(ContactPoint, Dir3)> = None;
+) -> Option<(Entity, Vec3, Dir3)> {
+    let mut closest_wall: Option<(Entity, ContactPoint, Dir3)> = None;
     move_and_slide.intersections(
         ctx.derived.collider(&ctx.state),
         transform.translation,
         transform.rotation,
         dist + ctx.cfg.move_and_slide.skin_width,
         &ctx.cfg.filter,
-        |_entity, contact_point, normal| {
+        |entity, contact_point, normal| {
             if normal.y.abs() < ctx.cfg.min_walk_cos
-                && !closest_wall.is_some_and(|(p, _)| p.penetration < contact_point.penetration)
+                && !closest_wall
+                    .is_some_and(|(_, point, _)| point.penetration >= contact_point.penetration)
             {
-                closest_wall = Some((*contact_point, normal));
+                closest_wall = Some((entity, *contact_point, normal));
             }
             true
         },
     );
-    closest_wall.map(|(p, normal)| (p.point, normal))
+    closest_wall.map(|(entity, point, normal)| (entity, point.point, normal))
 }
 
 fn update_grounded(
@@ -1363,13 +1777,24 @@ fn calculate_platform_movement(
     rigid_bodies: &Query<RigidBodyComponents, Without<CharacterController>>,
     time: &Time,
     ctx: &mut CtxItem,
-    transform: &mut Transform,
+    transform: &Transform,
 ) {
-    // Velocity, center of mass, and the body frame live on the rigid *body*, not
-    // the hit collider — which for a multi-collider body (e.g. the ship) is a child
-    // entity carrying only a pose. Resolve the body via `ColliderOf`; for a
-    // single-collider body the two coincide, and the fallbacks cover anything the
-    // body query doesn't supply.
+    let mut touch_point = transform.translation;
+    touch_point.y = ground.y;
+    let (platform_movement, platform_angular_velocity) =
+        platform_point_movement(touch_point, platform, rigid_bodies, time);
+    ctx.state.platform_velocity = platform_movement / time.delta_secs();
+    ctx.state.platform_angular_velocity = platform_angular_velocity;
+}
+
+fn platform_point_movement(
+    point: Vec3,
+    platform: &ColliderComponentsReadOnlyItem,
+    rigid_bodies: &Query<RigidBodyComponents, Without<CharacterController>>,
+    time: &Time,
+) -> (Vec3, Vec3) {
+    // Velocity, center of mass, and the body frame live on the rigid body. The
+    // hit collider can be a child that carries only a pose.
     let body = rigid_bodies.get(platform.body.body).ok();
     let body_pos = body.as_ref().map(|b| b.pos.0).unwrap_or(platform.pos.0);
     let body_rot = body.as_ref().map(|b| b.rot.0).unwrap_or(platform.rot.0);
@@ -1389,25 +1814,20 @@ fn calculate_platform_movement(
         .or_else(|| platform.ang_vel.map(|v| v.0))
         .unwrap_or(Vec3::ZERO);
 
-    let ground_com = (body_rot * platform_com) + body_pos;
+    let center_of_mass = body_rot * platform_com + body_pos;
     let platform_transform = Transform::IDENTITY
-        .with_translation(ground_com)
+        .with_translation(center_of_mass)
         .with_rotation(body_rot);
     let next_platform_transform = Transform::IDENTITY
-        .with_translation(ground_com + platform_lin_vel * time.delta_secs())
+        .with_translation(center_of_mass + platform_lin_vel * time.delta_secs())
         .with_rotation(Quat::from_scaled_axis(platform_ang_vel * time.delta_secs()) * body_rot);
-    let mut touch_point = transform.translation;
-    touch_point.y = ground.y;
-
-    let platform_movement = next_platform_transform.transform_point(
+    let movement = next_platform_transform.transform_point(
         platform_transform
             .compute_affine()
             .inverse()
-            .transform_point3(touch_point),
-    ) - touch_point;
-
-    ctx.state.platform_velocity = platform_movement / time.delta_secs();
-    ctx.state.platform_angular_velocity = platform_ang_vel;
+            .transform_point3(point),
+    ) - point;
+    (movement, platform_ang_vel)
 }
 
 fn friction(
@@ -1428,7 +1848,6 @@ fn friction(
         return;
     }
 
-    let mut drop = 0.0;
     let surface_friction =
         // use ground friction if grounded
         ctx.state.grounded
@@ -1451,9 +1870,9 @@ fn friction(
 
     let friction = ctx.cfg.friction_hz * surface_friction;
     let control = f32::max(speed, ctx.cfg.stop_speed);
-    drop += control * friction * time.delta_secs();
+    let speed_drop = control * friction * time.delta_secs();
 
-    let mut new_speed = (speed - drop).max(0.0);
+    let mut new_speed = (speed - speed_drop).max(0.0);
     if new_speed != speed {
         new_speed /= speed;
         ctx.velocity.0 *= new_speed;
@@ -1477,24 +1896,21 @@ fn handle_tac(
     if wish_velocity.length_squared() < 0.1 || ctx.state.last_tac.elapsed() < ctx.cfg.tac_cooldown {
         return None;
     }
-    let normal = if let Some(hit) = cast_move(
+    let normal = cast_move(
         ctx.velocity.0 * time.delta_secs(),
         move_and_slide,
         ctx,
         transform,
-    ) {
-        hit.normal1
-    } else if let Some(hit) = cast_move(
-        wish_velocity * time.delta_secs(),
-        move_and_slide,
-        ctx,
-        transform,
-    ) {
-        hit.normal1
-    } else {
-        // No wall to tic tac off of, we're in free-fall.
-        return None;
-    };
+    )
+    .or_else(|| {
+        cast_move(
+            wish_velocity * time.delta_secs(),
+            move_and_slide,
+            ctx,
+            transform,
+        )
+    })?
+    .normal1;
     // Don't tac off of ceilings/overhangs
     if normal.y < -0.01 {
         return None;
@@ -1521,8 +1937,17 @@ fn handle_ledge_jump_dir(ctx: &mut CtxItem) -> Option<Vec3> {
             .input
             .mantled
             .as_ref()
-            .is_some_and(|m| m.elapsed() < ctx.cfg.mantle_input_buffer)
-        || ctx.input.jumped.is_none()
+            .is_some_and(|mantle| mantle.elapsed() <= ctx.cfg.mantle_input_buffer)
+        || ctx
+            .input
+            .craned
+            .as_ref()
+            .is_some_and(|crane| crane.elapsed() <= ctx.cfg.crane_input_buffer)
+        || ctx
+            .input
+            .jumped
+            .as_ref()
+            .is_none_or(|jump| jump.elapsed() > ctx.cfg.jump_input_buffer)
     {
         return None;
     }
@@ -1657,6 +2082,31 @@ fn calculate_3d_wish_velocity(ctx: &CtxItem) -> Vec3 {
     wish_dir * speed
 }
 
+fn cancel_mantle_on_crouch(ctx: &mut CtxItem) {
+    if cancel_mantle_state_on_crouch(&mut ctx.input, &mut ctx.state) {
+        ctx.velocity.0 = Vec3::ZERO;
+    }
+}
+
+fn cancel_mantle_state_on_crouch(
+    input: &mut AccumulatedInput,
+    state: &mut CharacterControllerState,
+) -> bool {
+    if !input.crouched {
+        return false;
+    }
+
+    input.craned = None;
+    input.mantled = None;
+    if state.mantle.take().is_none() {
+        return false;
+    }
+
+    state.platform_velocity = Vec3::ZERO;
+    state.platform_angular_velocity = Vec3::ZERO;
+    true
+}
+
 fn handle_crouching(
     move_and_slide: &MoveAndSlide,
     waters: &Query<Entity>,
@@ -1723,6 +2173,17 @@ pub(crate) fn forward(orientation: Quat) -> Vec3 {
     orientation * Vec3::NEG_Z
 }
 
+fn is_facing_mantle(orientation: Quat, wall_normal: Dir3, min_cos: f32) -> bool {
+    let facing = forward(orientation);
+    let Some(facing) = vec3(facing.x, 0.0, facing.z).try_normalize() else {
+        return false;
+    };
+    let Some(toward_wall) = vec3(-wall_normal.x, 0.0, -wall_normal.z).try_normalize() else {
+        return false;
+    };
+    facing.dot(toward_wall) >= min_cos
+}
+
 /// Convenience for getting the right vector corresponding to an orientation.
 #[must_use]
 pub(crate) fn right(orientation: Quat) -> Vec3 {
@@ -1731,11 +2192,265 @@ pub(crate) fn right(orientation: Quat) -> Vec3 {
 
 #[cfg(test)]
 mod tests {
+    use std::f32::consts::PI;
+
+    use bevy_time::Stopwatch;
+
     use super::*;
 
     const RADIUS: f32 = 0.3;
     const STANDING_SEGMENT_LENGTH: f32 = 0.643_145;
     const STANDING_HEIGHT: f32 = STANDING_SEGMENT_LENGTH + RADIUS * 2.0;
+
+    #[test]
+    fn crouching_uses_standing_acceleration_magnitude() {
+        let standing = acceleration_delta(3.0, 0.0, 3.0, 8.0, 1.0 / 64.0);
+        let crouching = acceleration_delta(2.0, 0.0, 3.0, 8.0, 1.0 / 64.0);
+
+        assert!((standing - crouching).abs() < 1.0e-6);
+        assert_eq!(acceleration_delta(2.0, 0.0, 3.0, 8.0, 1.0), 2.0);
+    }
+
+    #[test]
+    fn traversal_cooldown_is_shared_for_cranes_and_mantles() {
+        let controller = CharacterController::default();
+        let mut state = CharacterControllerState {
+            last_traversal: Stopwatch::new(),
+            ..default()
+        };
+
+        assert_eq!(
+            controller.traversal_cooldown,
+            std::time::Duration::from_millis(100)
+        );
+        assert!(!can_start_traversal(&controller, &state));
+        state
+            .last_traversal
+            .tick(std::time::Duration::from_millis(99));
+        assert!(!can_start_traversal(&controller, &state));
+        state
+            .last_traversal
+            .tick(std::time::Duration::from_millis(1));
+        assert!(can_start_traversal(&controller, &state));
+    }
+
+    #[test]
+    fn mantle_to_crane_transition_reaches_from_the_hanging_body() {
+        let controller = CharacterController::default();
+        let airborne = CharacterControllerState::default();
+        let mantling = CharacterControllerState {
+            mantle: Some(MantleState {
+                ledge_position: Vec3::Y,
+                body_offset_from_ledge: Vec3::NEG_Y,
+                ledge_entity: Entity::PLACEHOLDER,
+                wall_normal: Dir3::Z,
+                look_yaw_offset: 0.0,
+                attachment_velocity: None,
+                attachment_follow_error: 0.0,
+            }),
+            ..default()
+        };
+
+        assert_eq!(crane_reach_for_state(&airborne), CraneReach::ArmBase);
+        let reach = crane_reach_for_state(&mantling);
+        assert_eq!(reach, CraneReach::Mantle);
+        assert!(
+            crane_height(&controller, reach, &mantling, 0.9) > controller.grounded_crane_height
+        );
+    }
+
+    #[test]
+    fn grounded_mantle_reach_includes_jump_height() {
+        let controller = CharacterController::default();
+        let airborne = mantle_cast_height(&controller, false);
+        let grounded = mantle_cast_height(&controller, true);
+
+        assert!(grounded > airborne);
+        assert!((grounded - airborne - controller.jump_height).abs() < 1.0e-6);
+    }
+
+    #[test]
+    fn idle_traversal_uses_the_body_facing_direction() {
+        assert_eq!(
+            traversal_wish_velocity(Vec3::ZERO, Quat::IDENTITY, 3.0),
+            Vec3::NEG_Z * 3.0
+        );
+        assert_eq!(
+            traversal_wish_velocity(Vec3::X * 2.0, Quat::IDENTITY, 3.0),
+            Vec3::X * 2.0
+        );
+    }
+
+    #[test]
+    fn mantle_crane_wish_points_into_the_wall() {
+        assert!(
+            mantle_crane_wish_velocity(Dir3::Z, 3.0)
+                .expect("horizontal wall should produce a crane wish")
+                .abs_diff_eq(Vec3::NEG_Z * 3.0, 1.0e-6)
+        );
+    }
+
+    #[test]
+    fn mantle_begins_above_the_selected_crane_reach() {
+        let controller = CharacterController::default();
+        let standing_body_height = 0.9;
+
+        for is_grounded in [false, true] {
+            let boundary =
+                crane_reach_in_mantle_frame(&controller, standing_body_height, is_grounded);
+            assert!(!is_above_crane_reach(
+                boundary,
+                &controller,
+                standing_body_height,
+                is_grounded,
+            ));
+            assert!(is_above_crane_reach(
+                boundary + 1.0e-3,
+                &controller,
+                standing_body_height,
+                is_grounded,
+            ));
+        }
+
+        assert!(
+            crane_reach_in_mantle_frame(&controller, standing_body_height, true)
+                > crane_reach_in_mantle_frame(&controller, standing_body_height, false)
+        );
+    }
+
+    #[test]
+    fn mantle_contact_projects_the_top_hit_onto_the_wall_edge() {
+        let wall_position = Vec3::new(0.0, 0.5, 2.0);
+        let top_position = Vec3::new(0.25, 1.5, 1.7);
+        let ledge = mantle_ledge_position(wall_position, Dir3::Z, top_position)
+            .expect("finite contacts should define a ledge");
+
+        assert!(ledge.abs_diff_eq(Vec3::new(0.25, 1.5, 2.0), 1.0e-6));
+    }
+
+    #[test]
+    fn mantle_body_offset_uses_fixed_wall_clearance_and_height() {
+        let offset = mantle_body_offset(Dir3::Z, 0.315, -1.1)
+            .expect("finite mantle geometry should define an offset");
+
+        assert!(offset.abs_diff_eq(Vec3::new(0.0, -1.1, 0.315), 1.0e-6));
+        assert!(mantle_body_offset(Dir3::Z, 0.315, f32::NAN).is_none());
+    }
+
+    #[test]
+    fn mantle_requires_body_to_face_within_thirty_degrees() {
+        let min_cos = 30.0_f32.to_radians().cos();
+
+        assert!(is_facing_mantle(Quat::IDENTITY, Dir3::Z, min_cos));
+        assert!(is_facing_mantle(
+            Quat::from_rotation_y(29.0_f32.to_radians()),
+            Dir3::Z,
+            min_cos,
+        ));
+        assert!(!is_facing_mantle(
+            Quat::from_rotation_y(31.0_f32.to_radians()),
+            Dir3::Z,
+            min_cos,
+        ));
+        assert!(!is_facing_mantle(
+            Quat::from_rotation_y(PI),
+            Dir3::Z,
+            min_cos,
+        ));
+    }
+
+    #[test]
+    fn separate_static_bodies_can_form_one_mantle_ledge() {
+        let ledge = Entity::from_raw_u32(1).expect("test entity index should be valid");
+        let surface = Entity::from_raw_u32(2).expect("test entity index should be valid");
+
+        assert!(mantle_surface_bodies_are_compatible(
+            ledge,
+            surface,
+            RigidBody::Static,
+            RigidBody::Static,
+        ));
+        assert!(mantle_surface_bodies_are_compatible(
+            ledge,
+            ledge,
+            RigidBody::Kinematic,
+            RigidBody::Dynamic,
+        ));
+        assert!(!mantle_surface_bodies_are_compatible(
+            ledge,
+            surface,
+            RigidBody::Kinematic,
+            RigidBody::Kinematic,
+        ));
+    }
+
+    #[test]
+    fn mantle_acceleration_limit_uses_attachment_point_velocity() {
+        assert!(!exceeds_mantle_acceleration(
+            Vec3::ZERO,
+            Vec3::X * 0.5,
+            0.1,
+            6.0,
+        ));
+        assert!(exceeds_mantle_acceleration(
+            Vec3::ZERO,
+            Vec3::X * 0.5,
+            0.1,
+            4.0,
+        ));
+        assert!(exceeds_mantle_acceleration(Vec3::ZERO, Vec3::X, 0.0, 10.0,));
+    }
+
+    #[test]
+    fn mantle_requires_exact_attachment_displacement() {
+        let required_movement = Vec3::new(0.2, 0.0, 0.0);
+
+        assert!(attachment_follow_error(required_movement, required_movement).abs() < 1.0e-6);
+        assert!((attachment_follow_error(Vec3::ZERO, required_movement) - 0.2).abs() < 1.0e-6);
+        assert!(
+            (attachment_follow_error(Vec3::Y * 0.1, required_movement) - 0.05_f32.sqrt()).abs()
+                < 1.0e-6
+        );
+        assert!(attachment_follow_error(Vec3::ZERO, Vec3::X * 0.01) < 0.03);
+        assert!(attachment_follow_error(Vec3::ZERO, Vec3::X * 0.04) > 0.03);
+        assert!(attachment_follow_error(Vec3::NAN, Vec3::ZERO).is_infinite());
+    }
+
+    #[test]
+    fn mantle_attachment_preserves_ledge_relative_offset() {
+        let mut ledge_position = Vec3::new(1.0, 2.0, 3.0);
+        let mut body_offset = Vec3::new(0.5, -1.0, 0.25);
+        let previous_body_target = ledge_position + body_offset;
+        let body_position = previous_body_target + Vec3::Y * 0.1;
+        let ledge_movement = Vec3::new(0.25, 0.5, -0.75);
+        let platform_rotation = Quat::from_rotation_y(PI / 2.0);
+
+        let (required_movement, ledge_movement) = advance_mantle_attachment(
+            body_position,
+            &mut ledge_position,
+            &mut body_offset,
+            ledge_movement,
+            platform_rotation,
+        );
+
+        assert!(
+            ledge_position.abs_diff_eq(Vec3::new(1.25, 2.5, 2.25), 1.0e-6),
+            "ledge contact should follow platform translation"
+        );
+        assert!(
+            body_offset.abs_diff_eq(platform_rotation * Vec3::new(0.5, -1.0, 0.25), 1.0e-6),
+            "body offset should rotate with the ledge"
+        );
+        let body_target = ledge_position + body_offset;
+        assert!(
+            (body_position + required_movement).abs_diff_eq(body_target, 1.0e-6),
+            "required movement should restore the fixed ledge-relative offset"
+        );
+        assert!(
+            (previous_body_target + ledge_movement).abs_diff_eq(body_target, 1.0e-6),
+            "ledge-driven movement should exclude positional correction"
+        );
+    }
 
     #[test]
     fn crouching_capsule_uses_requested_total_height_and_preserves_bottom() {
@@ -1746,6 +2461,64 @@ mod tests {
 
         assert!((crouching_aabb.size().y - 0.95).abs() < 1.0e-6);
         assert!((crouching_aabb.min.y - standing_aabb.min.y).abs() < 1.0e-6);
+    }
+
+    #[test]
+    fn crouching_capsule_uses_directional_support_for_wall_clearance() {
+        let standing = Collider::capsule(RADIUS, STANDING_SEGMENT_LENGTH);
+        let crouching = make_crouching_collider(&standing, STANDING_HEIGHT, 0.95);
+        let horizontal = collider_support_distance(&crouching, Quat::IDENTITY, Dir3::X)
+            .expect("crouching capsule should have horizontal support");
+        let tilted = collider_support_distance(
+            &crouching,
+            Quat::IDENTITY,
+            Dir3::new(Vec3::new(1.0, 1.0, 0.0)).expect("direction should be nonzero"),
+        )
+        .expect("crouching capsule should have tilted support");
+
+        assert!((horizontal - RADIUS).abs() < 1.0e-6);
+        assert!(tilted > horizontal);
+    }
+
+    #[test]
+    fn mantle_body_offset_can_lower_the_character() {
+        let body_position = Vec3::Y;
+        let ledge_position = Vec3::Y * 1.2;
+        let offset = mantle_body_offset(Dir3::Z, 0.315, -1.1)
+            .expect("finite reach should define a mantle offset");
+
+        assert!(ledge_position.y + offset.y < body_position.y);
+    }
+
+    #[test]
+    fn crouch_cancels_mantle_and_clears_traversal_requests() {
+        let mut input = AccumulatedInput {
+            crouched: true,
+            craned: Some(Stopwatch::new()),
+            mantled: Some(Stopwatch::new()),
+            ..default()
+        };
+        let mut state = CharacterControllerState {
+            platform_velocity: Vec3::X,
+            platform_angular_velocity: Vec3::Y,
+            mantle: Some(MantleState {
+                ledge_position: Vec3::Y,
+                body_offset_from_ledge: Vec3::NEG_Y,
+                ledge_entity: Entity::PLACEHOLDER,
+                wall_normal: Dir3::Z,
+                look_yaw_offset: 0.0,
+                attachment_velocity: Some(Vec3::X),
+                attachment_follow_error: 0.0,
+            }),
+            ..default()
+        };
+
+        assert!(cancel_mantle_state_on_crouch(&mut input, &mut state));
+        assert!(state.mantle.is_none());
+        assert_eq!(state.platform_velocity, Vec3::ZERO);
+        assert_eq!(state.platform_angular_velocity, Vec3::ZERO);
+        assert!(input.craned.is_none());
+        assert!(input.mantled.is_none());
     }
 
     #[test]
