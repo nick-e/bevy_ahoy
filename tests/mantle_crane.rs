@@ -23,6 +23,7 @@ const MANTLE_LEDGE_TOP: f32 = 2.0;
 const ROTATING_MANTLE_LEDGE_TOP: f32 = 2.2;
 const OUT_OF_REACH_TOP: f32 = 4.0;
 const POSITION_EPSILON: f32 = 0.035;
+const MANTLE_FOLLOW_TOLERANCE: f32 = SKIN_WIDTH * 2.0 + 1.0e-4;
 const FORWARD: Vec2 = Vec2::Y;
 
 #[derive(Clone, Copy, Default)]
@@ -101,6 +102,44 @@ impl Fixture {
         };
         fixture.warm_up();
         fixture
+    }
+
+    fn with_split_static_obstacle(obstacle_top: f32) -> (Self, Entity) {
+        let mut app = Self::app();
+        app.world_mut().spawn((
+            RigidBody::Static,
+            Collider::cuboid(20.0, 0.2, 20.0),
+            Transform::from_xyz(0.0, -0.1, 0.0),
+        ));
+        let wall = app
+            .world_mut()
+            .spawn((
+                RigidBody::Static,
+                Collider::cuboid(4.0, obstacle_top, 0.1),
+                Transform::from_xyz(0.0, obstacle_top * 0.5, WALL_FRONT_Z - 0.05),
+            ))
+            .id();
+        let platform_depth = OBSTACLE_DEPTH - 0.1;
+        let obstacle = app
+            .world_mut()
+            .spawn((
+                RigidBody::Static,
+                Collider::cuboid(4.0, 0.1, platform_depth),
+                Transform::from_xyz(
+                    0.0,
+                    obstacle_top - 0.05,
+                    WALL_FRONT_Z - 0.1 - platform_depth * 0.5,
+                ),
+            ))
+            .id();
+        let character = Self::spawn_character(&mut app);
+        let mut fixture = Self {
+            app,
+            character,
+            obstacle,
+        };
+        fixture.warm_up();
+        (fixture, wall)
     }
 
     fn with_moving_world(obstacle_top: f32, velocity: Vec3) -> Self {
@@ -231,8 +270,34 @@ impl Fixture {
         self.output().traversal_candidate
     }
 
+    fn crane_output(&self) -> Option<CraneOutput> {
+        self.output().crane
+    }
+
     fn mantle_output(&self) -> Option<MantleOutput> {
         self.output().mantle.clone()
+    }
+
+    fn mantle_attachment_target(&self) -> Option<Vec3> {
+        self.state()
+            .mantle
+            .map(|mantle| mantle.ledge_position + mantle.body_offset_from_ledge)
+    }
+
+    fn is_mantle_attached(&self) -> bool {
+        self.mantle_attachment_target()
+            .is_some_and(|target| self.position().distance(target) <= MANTLE_FOLLOW_TOLERANCE)
+    }
+
+    fn start_and_attach_mantle(&mut self) -> Vec3 {
+        self.tick(Vec2::ZERO, TraversalRequest::MANTLE);
+        for _ in 0..32 {
+            if self.is_mantle_attached() {
+                return self.tick(Vec2::ZERO, TraversalRequest::default());
+            }
+            self.tick(Vec2::ZERO, TraversalRequest::default());
+        }
+        panic!("mantle did not reach its attachment within 33 ticks");
     }
 
     fn obstacle_penetration(&self) -> Option<f32> {
@@ -266,6 +331,17 @@ impl Fixture {
         )
         .expect("fixture colliders should support contact queries")
         .map(|contact| contact.penetration)
+    }
+
+    fn obstacle_local_position(&self, world_position: Vec3) -> Vec3 {
+        let world = self.app.world();
+        let position = world
+            .get::<Position>(self.obstacle)
+            .expect("obstacle should have a position");
+        let rotation = world
+            .get::<Rotation>(self.obstacle)
+            .expect("obstacle should have a rotation");
+        rotation.0.inverse() * (world_position - position.0)
     }
 
     fn is_craning(&self) -> bool {
@@ -322,6 +398,7 @@ fn crane_candidate_completes_vertical_traversal_over_fixed_ticks() {
         candidate.ledge_position
     );
     assert_wall_normal(candidate.wall_normal);
+    assert!(fixture.crane_output().is_none());
 
     let first = fixture.tick(Vec2::ZERO, TraversalRequest::CRANE);
     assert!(
@@ -332,23 +409,82 @@ fn crane_candidate_completes_vertical_traversal_over_fixed_ticks() {
         fixture.candidate().is_none(),
         "an active crane should not also report an available traversal"
     );
+    assert_vec3_close(first, start, 0.005, "first crane contact position");
+    let first_output = fixture
+        .crane_output()
+        .expect("an active crane should emit output");
+    assert_eq!(first_output.support, CraneSupport::Hands);
+    assert_eq!(first_output.phase, CranePhase::LedgeContact);
+    assert_vec3_close(
+        first_output.ledge_position,
+        candidate.ledge_position,
+        POSITION_EPSILON,
+        "crane output ledge",
+    );
+    assert_wall_normal(first_output.wall_normal);
+
+    let mut contact_ticks = 1;
+    let mut previous = first;
+    let mut first_vertical = None;
+    for _ in 0..32 {
+        assert!(fixture.is_craning(), "crane ended before vertical travel");
+        let next = fixture.tick(Vec2::ZERO, TraversalRequest::default());
+        let output = fixture
+            .crane_output()
+            .expect("every active crane tick should emit output");
+        assert_eq!(output.support, CraneSupport::Hands);
+        assert_vec3_close(
+            output.ledge_position,
+            candidate.ledge_position,
+            POSITION_EPSILON,
+            "retained crane output ledge",
+        );
+        assert_wall_normal(output.wall_normal);
+        match output.phase {
+            CranePhase::LedgeContact => {
+                contact_ticks += 1;
+                assert_vec3_close(next, previous, 0.005, "crane contact position");
+                previous = next;
+            }
+            CranePhase::VerticalTravel => {
+                assert!(
+                    next.y > previous.y + 0.05,
+                    "crane should rise after contact: {previous:?} -> {next:?}"
+                );
+                first_vertical = Some(next);
+                break;
+            }
+            CranePhase::LedgeEntry => {
+                panic!("crane entered the ledge before vertical travel")
+            }
+        }
+    }
+    let first_vertical = first_vertical.expect("crane did not begin vertical travel");
     assert!(
-        first.y > start.y + 0.05,
-        "crane should move upward on its first tick: {start:?} -> {first:?}"
+        contact_ticks > 1,
+        "crane contact should span multiple fixed ticks"
     );
 
-    let second = fixture.tick(Vec2::ZERO, TraversalRequest::default());
-    assert!(
-        second.y > first.y + 0.05,
-        "crane should continue upward across ticks: {first:?} -> {second:?}"
-    );
-
-    let mut previous = second;
+    let mut saw_ledge_entry = false;
+    let mut previous = first_vertical;
     for _ in 0..32 {
         if !fixture.is_craning() {
             break;
         }
         let next = fixture.tick(Vec2::ZERO, TraversalRequest::default());
+        let output = fixture
+            .crane_output()
+            .expect("every active crane tick should emit output");
+        assert_eq!(output.support, CraneSupport::Hands);
+        assert_vec3_close(
+            output.ledge_position,
+            candidate.ledge_position,
+            POSITION_EPSILON,
+            "retained crane output ledge",
+        );
+        assert_wall_normal(output.wall_normal);
+        assert_ne!(output.phase, CranePhase::LedgeContact);
+        saw_ledge_entry |= output.phase == CranePhase::LedgeEntry;
         assert!(
             next.y + POSITION_EPSILON >= previous.y,
             "crane moved downward before completion: {previous:?} -> {next:?}"
@@ -364,6 +500,7 @@ fn crane_candidate_completes_vertical_traversal_over_fixed_ticks() {
         !fixture.is_mantling(),
         "crane should not enter mantle state"
     );
+    assert!(saw_ledge_entry, "crane did not emit ledge entry");
 
     let end = fixture.position();
     assert_close(
@@ -380,6 +517,50 @@ fn crane_candidate_completes_vertical_traversal_over_fixed_ticks() {
         fixture.state().grounded.is_some(),
         "completed crane should leave the character grounded on the ledge"
     );
+    assert!(
+        fixture.crane_output().is_some(),
+        "the final active crane tick should retain its output"
+    );
+    fixture.tick(Vec2::ZERO, TraversalRequest::default());
+    assert!(
+        fixture.crane_output().is_none(),
+        "the next update should clear stale crane output"
+    );
+}
+
+#[test]
+fn crane_support_is_classified_once_at_start() {
+    let mut fixture = Fixture::new(LOW_LEDGE_TOP);
+    fixture
+        .app
+        .world_mut()
+        .get_mut::<CharacterController>(fixture.character)
+        .expect("character should have controller config")
+        .crane_waist_height = 10.0;
+
+    fixture.tick(Vec2::ZERO, TraversalRequest::CRANE);
+    assert_eq!(
+        fixture
+            .crane_output()
+            .expect("active crane should emit output")
+            .support,
+        CraneSupport::Foot
+    );
+
+    fixture
+        .app
+        .world_mut()
+        .get_mut::<CharacterController>(fixture.character)
+        .expect("character should have controller config")
+        .crane_waist_height = -10.0;
+    fixture.tick(Vec2::ZERO, TraversalRequest::default());
+    assert_eq!(
+        fixture
+            .crane_output()
+            .expect("active crane should retain output")
+            .support,
+        CraneSupport::Foot
+    );
 }
 
 #[test]
@@ -395,6 +576,7 @@ fn crane_applies_inherited_platform_velocity_once_per_tick() {
 
     let expected_delta = platform_speed / TICK_HZ as f32;
     let mut previous = fixture.position();
+    let mut previous_ledge = None;
     for tick in 0..40 {
         let request = if tick == 0 {
             TraversalRequest::CRANE
@@ -402,13 +584,28 @@ fn crane_applies_inherited_platform_velocity_once_per_tick() {
             TraversalRequest::default()
         };
         let next = fixture.tick(Vec2::ZERO, request);
+        let output = fixture
+            .crane_output()
+            .expect("active crane should emit output");
+        if tick == 0 {
+            assert_eq!(output.phase, CranePhase::LedgeContact);
+        }
         assert_close(
             next.x - previous.x,
             expected_delta,
             0.002,
             "crane platform displacement",
         );
+        if let Some(previous_ledge) = previous_ledge {
+            assert_close(
+                output.ledge_position.x - previous_ledge,
+                expected_delta,
+                0.002,
+                "crane ledge-contact displacement",
+            );
+        }
         previous = next;
+        previous_ledge = Some(output.ledge_position.x);
         if !fixture.is_craning() {
             break;
         }
@@ -417,6 +614,131 @@ fn crane_applies_inherited_platform_velocity_once_per_tick() {
         !fixture.is_craning(),
         "moving-platform crane did not finish"
     );
+}
+
+#[test]
+fn crane_follows_vertical_platform_motion_during_ledge_contact() {
+    let platform_speed = 0.5;
+    let mut fixture = Fixture::with_moving_world(LOW_LEDGE_TOP, Vec3::Y * platform_speed);
+    fixture.tick(Vec2::ZERO, TraversalRequest::CRANE);
+    let mut previous_position = fixture.position();
+    let mut previous_ledge = fixture
+        .crane_output()
+        .expect("active crane should emit output")
+        .ledge_position;
+    let expected_delta = platform_speed / TICK_HZ as f32;
+
+    for _ in 0..4 {
+        let next_position = fixture.tick(Vec2::ZERO, TraversalRequest::default());
+        let output = fixture
+            .crane_output()
+            .expect("contact phase should emit crane output");
+        assert_eq!(output.phase, CranePhase::LedgeContact);
+        assert_close(
+            next_position.y - previous_position.y,
+            expected_delta,
+            0.002,
+            "vertical crane platform displacement",
+        );
+        assert_close(
+            output.ledge_position.y - previous_ledge.y,
+            expected_delta,
+            0.002,
+            "vertical crane ledge-contact displacement",
+        );
+        previous_position = next_position;
+        previous_ledge = output.ledge_position;
+    }
+}
+
+#[test]
+fn crane_contact_rotates_with_the_selected_ledge() {
+    let mut fixture = Fixture::with_body(LOW_LEDGE_TOP, RigidBody::Kinematic);
+    let body_position_in_platform = fixture.obstacle_local_position(fixture.position());
+    fixture
+        .app
+        .world_mut()
+        .entity_mut(fixture.obstacle)
+        .insert(AngularVelocity(Vec3::Y * 0.5));
+
+    fixture.tick(Vec2::ZERO, TraversalRequest::CRANE);
+    let mut maximum_normal_x = 0.0_f32;
+    for _ in 0..6 {
+        fixture.tick(Vec2::ZERO, TraversalRequest::default());
+        let output = fixture
+            .crane_output()
+            .expect("rotating contact phase should emit crane output");
+        assert_eq!(output.phase, CranePhase::LedgeContact);
+        maximum_normal_x = maximum_normal_x.max(output.wall_normal.x.abs());
+        assert_vec3_close(
+            fixture.obstacle_local_position(fixture.position()),
+            body_position_in_platform,
+            0.005,
+            "rotating crane body attachment",
+        );
+    }
+    assert!(
+        maximum_normal_x > 0.02,
+        "crane output wall normal did not follow ledge rotation"
+    );
+}
+
+#[test]
+fn crane_cancels_if_the_wall_disappears_during_ledge_contact() {
+    let (mut fixture, wall) = Fixture::with_split_static_obstacle(LOW_LEDGE_TOP);
+    fixture.tick(Vec2::ZERO, TraversalRequest::CRANE);
+    assert_eq!(
+        fixture
+            .crane_output()
+            .expect("active crane should emit output")
+            .phase,
+        CranePhase::LedgeContact
+    );
+
+    remove_split_crane_wall(&mut fixture, wall);
+    fixture.tick(Vec2::ZERO, TraversalRequest::default());
+
+    assert!(!fixture.is_craning());
+    assert!(fixture.crane_output().is_none());
+}
+
+#[test]
+fn crane_cancels_if_the_wall_disappears_during_vertical_travel() {
+    let (mut fixture, wall) = Fixture::with_split_static_obstacle(LOW_LEDGE_TOP);
+    fixture.tick(Vec2::ZERO, TraversalRequest::CRANE);
+    for _ in 0..20 {
+        fixture.tick(Vec2::ZERO, TraversalRequest::default());
+        if fixture
+            .crane_output()
+            .is_some_and(|output| output.phase == CranePhase::VerticalTravel)
+        {
+            break;
+        }
+    }
+    assert_eq!(
+        fixture
+            .crane_output()
+            .expect("active crane should emit output")
+            .phase,
+        CranePhase::VerticalTravel
+    );
+
+    remove_split_crane_wall(&mut fixture, wall);
+    fixture.tick(Vec2::ZERO, TraversalRequest::default());
+
+    assert!(!fixture.is_craning());
+    assert!(fixture.crane_output().is_none());
+}
+
+fn remove_split_crane_wall(fixture: &mut Fixture, wall: Entity) {
+    fixture.app.world_mut().entity_mut(wall).despawn();
+    fixture
+        .app
+        .world_mut()
+        .get_mut::<Position>(fixture.obstacle)
+        .expect("ledge platform should have a position")
+        .0
+        .z -= 10.0;
 }
 
 #[test]
@@ -451,7 +773,7 @@ fn high_speed_crane_stops_at_validated_landing_depth() {
 }
 
 #[test]
-fn mantle_candidate_attaches_body_to_high_ledge() {
+fn mantle_candidate_approaches_then_attaches_body_to_high_ledge() {
     let mut fixture = Fixture::new(MANTLE_LEDGE_TOP);
     let start = fixture.position();
     let candidate = fixture
@@ -467,7 +789,7 @@ fn mantle_candidate_attaches_body_to_high_ledge() {
     );
     assert_wall_normal(candidate.wall_normal);
 
-    let attached_position = fixture.tick(Vec2::ZERO, TraversalRequest::MANTLE);
+    let first_position = fixture.tick(Vec2::ZERO, TraversalRequest::MANTLE);
     assert!(
         fixture.is_mantling(),
         "mantle should start on the input tick"
@@ -490,27 +812,83 @@ fn mantle_candidate_attaches_body_to_high_ledge() {
     );
     assert_wall_normal(output.wall_normal);
 
-    let mantle = fixture
-        .state()
-        .mantle
+    let attachment_target = fixture
+        .mantle_attachment_target()
         .expect("active mantle should retain attachment state");
-    let attachment_target = mantle.ledge_position + mantle.body_offset_from_ledge;
-    assert_vec3_close(
-        attached_position,
-        attachment_target,
-        POSITION_EPSILON,
-        "mantled body attachment",
+    let mantle_speed = fixture
+        .app
+        .world()
+        .get::<CharacterController>(fixture.character)
+        .expect("character should have controller config")
+        .mantle_speed;
+    let maximum_step = mantle_speed / TICK_HZ as f32;
+    let first_step = first_position.distance(start);
+    assert!(first_step > 0.01, "mantle approach did not move the body");
+    assert!(
+        first_step <= maximum_step + 0.005,
+        "mantle approach exceeded its speed bound: {first_step:.4} > {maximum_step:.4}"
     );
     assert!(
-        attached_position.distance(start) > 0.1,
-        "mantle should move the body to its attachment: {start:?} -> {attached_position:?}"
+        first_position.distance(attachment_target) > MANTLE_FOLLOW_TOLERANCE,
+        "mantle attached in one tick instead of approaching"
+    );
+    assert_vec3_close(
+        fixture.state().platform_velocity,
+        Vec3::ZERO,
+        0.005,
+        "static ledge platform velocity during approach",
     );
 
-    let next_position = fixture.tick(Vec2::ZERO, TraversalRequest::default());
+    let mut previous_position = first_position;
+    let mut previous_distance = first_position.distance(attachment_target);
+    for _ in 0..32 {
+        if fixture.is_mantle_attached() {
+            break;
+        }
+        let next = fixture.tick(Vec2::ZERO, TraversalRequest::default());
+        let next_target = fixture
+            .mantle_attachment_target()
+            .expect("approaching mantle should retain its target");
+        let next_distance = next.distance(next_target);
+        assert!(
+            next.distance(previous_position) <= maximum_step + 0.005,
+            "mantle approach exceeded its per-tick speed bound"
+        );
+        assert!(
+            next_distance <= previous_distance + 1.0e-5,
+            "mantle approach moved away from its attachment"
+        );
+        previous_position = next;
+        previous_distance = next_distance;
+    }
+    assert!(
+        fixture.is_mantle_attached(),
+        "mantle did not reach its attachment"
+    );
+    let geometric_attachment = fixture.position();
+    assert_vec3_close(
+        geometric_attachment,
+        fixture
+            .mantle_attachment_target()
+            .expect("attached mantle should retain its target"),
+        MANTLE_FOLLOW_TOLERANCE,
+        "geometric mantle attachment",
+    );
+
+    let attached_position = fixture.tick(Vec2::ZERO, TraversalRequest::default());
     assert!(
         fixture.is_mantling(),
         "mantle should persist while attached"
     );
+    assert_vec3_close(
+        attached_position,
+        fixture
+            .mantle_attachment_target()
+            .expect("attached mantle should retain its target"),
+        0.005,
+        "exact mantle attachment",
+    );
+    let next_position = fixture.tick(Vec2::ZERO, TraversalRequest::default());
     assert_vec3_close(
         next_position,
         attached_position,
@@ -520,9 +898,79 @@ fn mantle_candidate_attaches_body_to_high_ledge() {
 }
 
 #[test]
+fn mantle_approach_speed_is_relative_to_a_moving_ledge() {
+    let platform_speed = 6.0;
+    let mut fixture = Fixture::with_body(MANTLE_LEDGE_TOP, RigidBody::Kinematic);
+    fixture.tick(Vec2::ZERO, TraversalRequest::MANTLE);
+    assert!(fixture.is_mantling());
+    assert!(!fixture.is_mantle_attached());
+    fixture
+        .app
+        .world_mut()
+        .get_mut::<CharacterController>(fixture.character)
+        .expect("character should have controller config")
+        .max_mantle_acceleration = 1_000.0;
+
+    fixture
+        .app
+        .world_mut()
+        .entity_mut(fixture.obstacle)
+        .insert(LinearVelocity(Vec3::X * platform_speed));
+    let previous_position = fixture.position();
+    let previous_distance = previous_position.distance(
+        fixture
+            .mantle_attachment_target()
+            .expect("moving mantle should retain its attachment target"),
+    );
+    let expected_platform_delta = platform_speed / TICK_HZ as f32;
+
+    let next_position = fixture.tick(Vec2::ZERO, TraversalRequest::default());
+    assert!(
+        fixture.is_mantling(),
+        "constant ledge motion should retain the mantle approach"
+    );
+    assert_close(
+        fixture.state().platform_velocity.x,
+        platform_speed,
+        0.01,
+        "moving mantle attachment velocity",
+    );
+    let next_target = fixture
+        .mantle_attachment_target()
+        .expect("moving mantle should retain its attachment target");
+    let next_distance = next_position.distance(next_target);
+    assert!(
+        next_distance < previous_distance,
+        "mantle did not close ledge-relative distance: {previous_distance:.4} -> {next_distance:.4}"
+    );
+    assert_close(
+        next_position.x - previous_position.x,
+        expected_platform_delta,
+        0.005,
+        "moving mantle platform displacement",
+    );
+
+    let mut previous_position = next_position;
+    for _ in 0..4 {
+        let next_position = fixture.tick(Vec2::ZERO, TraversalRequest::default());
+        assert!(
+            fixture.is_mantling(),
+            "constant ledge motion should retain the mantle"
+        );
+        assert_close(
+            next_position.x - previous_position.x,
+            expected_platform_delta,
+            0.005,
+            "attached mantle platform displacement",
+        );
+        previous_position = next_position;
+    }
+}
+
+#[test]
 fn mantle_to_crane_press_waits_for_cooldown_instead_of_jumping() {
     let mut fixture = Fixture::new(MANTLE_LEDGE_TOP);
-    let attached = fixture.tick(Vec2::ZERO, TraversalRequest::MANTLE);
+    let attached = fixture.start_and_attach_mantle();
     assert!(fixture.is_mantling());
 
     let buffered = fixture.tick(Vec2::ZERO, TraversalRequest::CRANE_AND_JUMP);
@@ -560,6 +1008,49 @@ fn mantle_to_crane_press_waits_for_cooldown_instead_of_jumping() {
 }
 
 #[test]
+fn mantle_to_crane_and_ledge_jump_wait_for_geometric_attachment() {
+    let mut fixture = Fixture::new(MANTLE_LEDGE_TOP);
+    fixture
+        .app
+        .world_mut()
+        .get_mut::<CharacterController>(fixture.character)
+        .expect("character should have controller config")
+        .mantle_speed = 2.0;
+
+    fixture.tick(Vec2::ZERO, TraversalRequest::MANTLE);
+    assert!(fixture.is_mantling());
+    assert!(!fixture.is_mantle_attached());
+
+    fixture.tick(Vec2::ZERO, TraversalRequest::CRANE_AND_JUMP);
+    assert!(
+        fixture.is_mantling(),
+        "pre-attachment crane or ledge jump should not cancel the mantle"
+    );
+    assert!(!fixture.is_craning());
+    assert!(!fixture.is_mantle_attached());
+
+    for _ in 0..16 {
+        if fixture.is_mantle_attached() {
+            break;
+        }
+        fixture.tick(Vec2::ZERO, TraversalRequest::default());
+        assert!(fixture.is_mantling());
+        assert!(!fixture.is_craning());
+    }
+    assert!(
+        fixture.is_mantle_attached(),
+        "mantle did not attach before the crane input expired"
+    );
+
+    fixture.tick(Vec2::ZERO, TraversalRequest::default());
+    assert!(
+        fixture.is_craning(),
+        "buffered crane should start after geometric attachment"
+    );
+    assert!(!fixture.is_mantling());
+}
+
+#[test]
 fn shallow_high_ledge_rejects_mantle() {
     let mut fixture = Fixture::with_depth(MANTLE_LEDGE_TOP, 0.45);
     let start = fixture.position();
@@ -589,7 +1080,7 @@ fn sufficiently_deep_high_ledge_allows_mantle() {
 #[test]
 fn active_mantle_keeps_the_nearest_wall() {
     let mut fixture = Fixture::new(MANTLE_LEDGE_TOP);
-    fixture.tick(Vec2::ZERO, TraversalRequest::MANTLE);
+    fixture.start_and_attach_mantle();
     assert!(fixture.is_mantling());
 
     fixture.app.world_mut().spawn((
@@ -614,7 +1105,7 @@ fn rotating_mantle_ledge_keeps_upright_capsule_outside_the_body() {
         Some(TraversalKind::Mantle),
         "rotating fixture should begin with a mantle candidate"
     );
-    fixture.tick(Vec2::ZERO, TraversalRequest::MANTLE);
+    fixture.start_and_attach_mantle();
     assert!(fixture.is_mantling());
     fixture
         .app
@@ -640,6 +1131,14 @@ fn rotating_mantle_ledge_keeps_upright_capsule_outside_the_body() {
             .mantle_output()
             .expect("active rotating mantle should emit output");
         maximum_wall_tilt = maximum_wall_tilt.max(output.wall_normal.y.abs());
+        assert_vec3_close(
+            fixture.position(),
+            fixture
+                .mantle_attachment_target()
+                .expect("attached mantle should retain its target"),
+            MANTLE_FOLLOW_TOLERANCE,
+            "rotating mantle attachment",
+        );
         assert!(
             fixture
                 .obstacle_penetration()

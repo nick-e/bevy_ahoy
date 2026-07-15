@@ -14,8 +14,8 @@ pub mod prelude {
     pub(crate) use bevy_utils::prelude::*;
 
     pub use crate::{
-        AhoyPlugins, AhoySystems, CharacterController, CharacterControllerState, CraneState,
-        TraversalCandidate, TraversalKind, TraversalProbe,
+        AhoyPlugins, AhoySystems, CharacterController, CharacterControllerState, CraneOutput,
+        CranePhase, CraneState, CraneSupport, TraversalCandidate, TraversalKind, TraversalProbe,
         camera::{CharacterControllerCamera, CharacterControllerCameraOf},
         input::{
             Climbdown, Crane, Crouch, GlobalMovement, Jump, Mantle, Movement, RotateCamera, SwimUp,
@@ -224,6 +224,15 @@ pub struct CharacterController {
     /// The minimum body-forward alignment with a mantle wall.
     pub min_mantle_facing_cos: f32,
     pub crane_speed: f32,
+    /// Time between crane contact acquisition and crane-relative movement.
+    pub crane_contact_duration: Duration,
+    /// Body-local height used to classify crane support.
+    ///
+    /// A ledge strictly above the body origin plus this height uses
+    /// [`CraneSupport::Hands`]. Every other ledge uses [`CraneSupport::Foot`].
+    pub crane_waist_height: f32,
+    /// Maximum approach speed toward a mantle attachment in meters per second.
+    pub mantle_speed: f32,
     /// Maximum mantle-attachment acceleration in meters per second squared.
     pub max_mantle_acceleration: f32,
     pub min_ledge_grab_space: Cuboid,
@@ -287,6 +296,9 @@ impl Default for CharacterController {
             airborne_crane_height: 1.0,
             mantle_height: 1.0,
             crane_speed: 11.0,
+            crane_contact_duration: Duration::from_millis(200),
+            crane_waist_height: 0.0,
+            mantle_speed: 5.0,
             max_mantle_acceleration: 40.0,
             min_ledge_grab_space: Cuboid::new(0.2, 0.1, 0.2),
             mantle_body_offset_y: -1.0,
@@ -386,13 +398,41 @@ impl Default for CharacterControllerState {
     }
 }
 
+/// The body contact that supports a crane traversal.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Reflect)]
+#[cfg_attr(feature = "serialize", derive(serde::Serialize, serde::Deserialize))]
+pub enum CraneSupport {
+    /// The ledge is at or below the configured waist height.
+    Foot,
+    /// The ledge is strictly above the configured waist height.
+    Hands,
+}
+
+/// The current movement phase of a crane traversal.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Reflect)]
+#[cfg_attr(feature = "serialize", derive(serde::Serialize, serde::Deserialize))]
+pub enum CranePhase {
+    /// The character has acquired contact and has not started relative
+    /// movement.
+    LedgeContact,
+    /// The character is moving vertically to clear the ledge wall.
+    VerticalTravel,
+    /// The character is moving horizontally onto the ledge.
+    LedgeEntry,
+}
+
 /// The state of a crane in progress.
 #[derive(Clone, Copy, Reflect, PartialEq, Debug)]
 #[cfg_attr(feature = "serialize", derive(serde::Serialize, serde::Deserialize))]
 pub struct CraneState {
+    contact_time_left: Duration,
     height_left: f32,
     move_distance_left: f32,
     direction: Dir3,
+    support: CraneSupport,
+    ledge_position: Vec3,
+    ledge_entity: Entity,
+    wall_normal: Dir3,
 }
 
 /// The state of a mantle in progress.
@@ -411,8 +451,7 @@ pub struct MantleState {
     pub look_yaw_offset: f32,
     /// The previous ledge-driven velocity of the body attachment target.
     pub attachment_velocity: Option<Vec3>,
-    /// The current attachment-target displacement not realized by the
-    /// character.
+    /// The current requested mantle displacement not realized by the character.
     pub attachment_follow_error: f32,
 }
 
@@ -562,6 +601,10 @@ pub struct TraversalCandidate {
 #[cfg_attr(feature = "serialize", reflect(Serialize, Deserialize))]
 #[reflect(Component)]
 pub struct CharacterControllerOutput {
+    /// Details about an in-progress crane.
+    ///
+    /// This is [`None`] if a crane was not active during the current update.
+    pub crane: Option<CraneOutput>,
     /// Details about an in progress mantle.
     ///
     /// This is [`None`] if a mantle is not in progress.
@@ -570,6 +613,20 @@ pub struct CharacterControllerOutput {
     pub traversal_candidate: Option<TraversalCandidate>,
     /// The entities this character is touching.
     pub touching_entities: Vec<TouchingEntity>,
+}
+
+/// Properties computed while craning.
+#[derive(Clone, Copy, Debug, PartialEq, Reflect)]
+#[cfg_attr(feature = "serialize", derive(serde::Serialize, serde::Deserialize))]
+pub struct CraneOutput {
+    /// The body contact supporting the traversal.
+    pub support: CraneSupport,
+    /// The movement phase active during the current update.
+    pub phase: CranePhase,
+    /// The selected ledge contact in world space.
+    pub ledge_position: Vec3,
+    /// The selected ledge wall's outward normal in world space.
+    pub wall_normal: Dir3,
 }
 
 /// Properties computing while mantling.
