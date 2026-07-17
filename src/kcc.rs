@@ -18,6 +18,8 @@ use crate::{
     TraversalCandidate, TraversalKind, TraversalProbe, input::AccumulatedInput, prelude::*,
 };
 
+const STEP_CROSSING_GRACE_TICKS: f32 = 4.0;
+
 pub struct AhoyKccPlugin {
     pub schedule: Interned<dyn ScheduleLabel>,
 }
@@ -217,6 +219,7 @@ fn run_kcc(
         ctx.state.last_ground.tick(time.delta());
         ctx.state.last_tac.tick(time.delta());
         ctx.state.last_step_up.tick(time.delta());
+        ctx.state.step_crossing.tick(time.delta());
         ctx.state.last_step_down.tick(time.delta());
         ctx.state.last_traversal.tick(time.delta());
 
@@ -233,7 +236,7 @@ fn run_kcc(
         handle_crouching(&move_and_slide, &waters, &mut ctx, &mut transform);
         cancel_mantle_on_crouch(&mut ctx);
 
-        if ctx.water.level <= WaterLevel::Feet {
+        if ctx.water.level <= WaterLevel::Feet && !is_crossing_step(&time, &ctx) {
             // here we'd handle things like spectator, dead, noclip, etc.
             start_gravity(&time, &mut ctx);
         }
@@ -326,6 +329,7 @@ fn run_kcc(
                     wish_velocity_3d,
                     &time,
                     &move_and_slide,
+                    &colliders,
                     &mut ctx,
                     &mut transform,
                 );
@@ -334,6 +338,7 @@ fn run_kcc(
                     wish_velocity,
                     &time,
                     &move_and_slide,
+                    &colliders,
                     &mut ctx,
                     &mut transform,
                 );
@@ -342,6 +347,7 @@ fn run_kcc(
                     wish_velocity,
                     &time,
                     &move_and_slide,
+                    &colliders,
                     &mut ctx,
                     &mut transform,
                 );
@@ -371,7 +377,7 @@ fn run_kcc(
         }
         validate_velocity(&mut ctx);
 
-        if ctx.water.level <= WaterLevel::Feet {
+        if ctx.water.level <= WaterLevel::Feet && !is_crossing_step(&time, &ctx) {
             finish_gravity(&time, &mut ctx);
         }
 
@@ -414,6 +420,7 @@ fn ground_move(
     wish_velocity: Vec3,
     time: &Time,
     move_and_slide: &MoveAndSlide,
+    colliders: &Query<ColliderComponents>,
     ctx: &mut CtxItem,
     transform: &mut Transform,
 ) {
@@ -433,20 +440,25 @@ fn ground_move(
     let mut movement = ctx.velocity.0 * time.delta_secs();
     movement.y = 0.0;
 
-    let hit = cast_move(movement, move_and_slide, ctx, transform);
-
-    if hit.is_none() {
+    let Some(blocking_hit) = cast_move(movement, move_and_slide, ctx, transform) else {
         transform.translation += movement;
         ctx.velocity.0 -= ctx.state.platform_velocity;
         depenetrate_character(move_and_slide, ctx, transform);
-        snap_to_ground(move_and_slide, ctx, transform);
+        snap_to_ground(time, move_and_slide, ctx, transform);
         return;
     };
 
-    step_move(time, move_and_slide, ctx, transform);
+    step_move(
+        time,
+        move_and_slide,
+        colliders,
+        Some(blocking_hit),
+        ctx,
+        transform,
+    );
 
     ctx.velocity.0 -= ctx.state.platform_velocity;
-    snap_to_ground(move_and_slide, ctx, transform);
+    snap_to_ground(time, move_and_slide, ctx, transform);
 }
 
 fn ground_accelerate(wish_velocity: Vec3, acceleration_hz: f32, time: &Time, ctx: &mut CtxItem) {
@@ -481,13 +493,14 @@ fn air_move(
     wish_velocity: Vec3,
     time: &Time,
     move_and_slide: &MoveAndSlide,
+    colliders: &Query<ColliderComponents>,
     ctx: &mut CtxItem,
     transform: &mut Transform,
 ) {
     air_accelerate(wish_velocity, ctx.cfg.air_acceleration_hz, time, ctx);
     ctx.velocity.0 += ctx.state.platform_velocity;
 
-    step_move(time, move_and_slide, ctx, transform);
+    step_move(time, move_and_slide, colliders, None, ctx, transform);
 
     ctx.velocity.0 -= ctx.state.platform_velocity;
 }
@@ -510,6 +523,7 @@ fn water_move(
     mut wish_velocity: Vec3,
     time: &Time,
     move_and_slide: &MoveAndSlide,
+    colliders: &Query<ColliderComponents>,
     ctx: &mut CtxItem,
     transform: &mut Transform,
 ) {
@@ -527,7 +541,7 @@ fn water_move(
     water_accelerate(wish_velocity, ctx.cfg.water_acceleration_hz, time, ctx);
     ctx.velocity.0 += ctx.state.platform_velocity;
 
-    step_move(time, move_and_slide, ctx, transform);
+    step_move(time, move_and_slide, colliders, None, ctx, transform);
 
     ctx.velocity.0 -= ctx.state.platform_velocity;
 }
@@ -549,6 +563,8 @@ fn water_accelerate(wish_velocity: Vec3, acceleration_hz: f32, time: &Time, ctx:
 fn step_move(
     time: &Time,
     move_and_slide: &MoveAndSlide,
+    colliders: &Query<ColliderComponents>,
+    blocking_hit: Option<MoveHitData>,
     ctx: &mut CtxItem,
     transform: &mut Transform,
 ) {
@@ -594,31 +610,91 @@ fn step_move(
     move_character(time, move_and_slide, ctx, transform);
 
     let cast_dir = Dir3::NEG_Y;
-    let hit = cast_move(cast_dir * cast_len, move_and_slide, ctx, transform);
+    let raised_position = transform.translation;
+    let down_cast_len = cast_len + ctx.cfg.ground_distance;
+    let local_hit = cast_move(cast_dir * down_cast_len, move_and_slide, ctx, transform);
+    let mut landing_height = local_hit
+        .filter(|hit| hit.normal1.y >= ctx.cfg.min_walk_cos)
+        .map(|hit| raised_position.y - hit.distance);
+    let horizontal_velocity = Vec3::new(original_velocity.x, 0.0, original_velocity.z);
+
+    // A capsule can hit the floor or a ledge corner when one tick of movement
+    // is short. Probe beyond the blocking contact and solve the support plane
+    // height at the candidate's actual horizontal position.
+    if let Some(local_hit) = local_hit
+        && let Ok(horizontal_direction) = Dir3::new(horizontal_velocity)
+    {
+        let probe_anchor = blocking_hit.unwrap_or(local_hit).point1;
+        let distance_to_contact = (probe_anchor - raised_position)
+            .dot(*horizontal_direction)
+            .max(0.0);
+        let probe_distance = (distance_to_contact + ctx.cfg.min_step_ledge_space).max(0.0);
+        let probe_movement = *horizontal_direction * probe_distance;
+        if cast_move(probe_movement, move_and_slide, ctx, transform).is_none() {
+            transform.translation += probe_movement;
+            let support_tolerance = ctx.cfg.move_and_slide.skin_width * 2.0 + 1.0e-4;
+            if let Some(probe_hit) =
+                cast_move(cast_dir * down_cast_len, move_and_slide, ctx, transform)
+                && probe_hit.normal1.y >= ctx.cfg.min_walk_cos
+                && blocking_hit.is_none_or(|blocking_hit| {
+                    colliders
+                        .get(blocking_hit.entity)
+                        .ok()
+                        .zip(colliders.get(probe_hit.entity).ok())
+                        .is_some_and(|(blocking, support)| blocking.body.body == support.body.body)
+                })
+                && let Some(probe_height) = body_center_height_on_support_plane(
+                    ctx.derived.collider(&ctx.state),
+                    transform.rotation,
+                    raised_position,
+                    probe_hit.point1,
+                    probe_hit.normal1,
+                    ctx.cfg.move_and_slide.skin_width,
+                )
+                && (probe_height > original_position.y
+                    || (ctx.state.step_crossing.elapsed() <= time.delta().mul_f32(2.0)
+                        && (probe_height - original_position.y).abs() <= support_tolerance))
+                && probe_height <= raised_position.y
+                && raised_position.y - probe_height <= local_hit.distance + support_tolerance
+            {
+                landing_height = Some(probe_height);
+            }
+        }
+    }
+    transform.translation = raised_position;
 
     // If we either fall or slide down, use the direct move-and-slide instead
-    if !hit.is_some_and(|h| h.normal1.y >= ctx.cfg.min_walk_cos) {
+    let Some(landing_height) = landing_height else {
         transform.translation = down_position;
         ctx.velocity.0 = down_velocity;
         ctx.output.touching_entities = down_touching_entities;
         return;
     };
-    let hit = hit.unwrap();
-    transform.translation += cast_dir * hit.distance;
+    transform.translation.y = landing_height;
     depenetrate_character(move_and_slide, ctx, transform);
 
     let vec_up_pos = transform.translation;
 
     // use the one that went further
-    let down_dist = down_position.xz().distance_squared(original_position.xz());
-    let up_dist = vec_up_pos.xz().distance_squared(original_position.xz());
-    if down_dist >= up_dist {
+    let down_progress = down_position.xz().distance(original_position.xz());
+    let up_progress = raised_position.xz().distance(original_position.xz());
+    // The body can remain unsupported until its center passes the ledge edge.
+    // Only consecutive validated steps can retain raised-path tie preference.
+    let can_continue_step =
+        ctx.state.grounded.is_some() || ctx.state.step_crossing.elapsed() <= time.delta();
+    let is_step_lift_tie = can_continue_step
+        && down_progress <= up_progress + ctx.cfg.move_and_slide.skin_width
+        && vec_up_pos.y > down_position.y;
+    if down_progress >= up_progress && !is_step_lift_tie {
         transform.translation = down_position;
         ctx.velocity.0 = down_velocity;
         ctx.output.touching_entities = down_touching_entities;
     } else {
-        ctx.velocity.y = down_velocity.y;
+        // The rejected direct path can project a step-edge impact into vertical
+        // velocity. The accepted raised path clears it during the edge crossing.
+        ctx.velocity.y = 0.0;
         ctx.state.last_step_up.reset();
+        ctx.state.step_crossing.reset();
     }
 }
 
@@ -1637,6 +1713,29 @@ fn mantle_ledge_position(
     ledge_position.is_finite().then_some(ledge_position)
 }
 
+fn body_center_height_on_support_plane(
+    collider: &Collider,
+    rotation: Quat,
+    body_position: Vec3,
+    support_point: Vec3,
+    support_normal: Vec3,
+    skin_width: f32,
+) -> Option<f32> {
+    let normal = Dir3::new(support_normal).ok()?;
+    if normal.y <= f32::EPSILON {
+        return None;
+    }
+    let toward_support = Dir3::new(-*normal).ok()?;
+    let support_distance = collider_support_distance(collider, rotation, toward_support)?;
+    let horizontal_offset = body_position - support_point;
+    let height = support_point.y
+        + (support_distance + skin_width
+            - horizontal_offset.x * normal.x
+            - horizontal_offset.z * normal.z)
+            / normal.y;
+    height.is_finite().then_some(height)
+}
+
 fn collider_support_distance(collider: &Collider, rotation: Quat, direction: Dir3) -> Option<f32> {
     let local_direction = rotation.inverse() * *direction;
     let shape = collider.shape_scaled();
@@ -1761,7 +1860,18 @@ fn move_character_with_filter(
     ctx.velocity.0 = out.projected_velocity;
 }
 
-fn snap_to_ground(move_and_slide: &MoveAndSlide, ctx: &mut CtxItem, transform: &mut Transform) {
+fn is_crossing_step(time: &Time, ctx: &CtxItem) -> bool {
+    ctx.state.crane.is_none()
+        && ctx.state.mantle.is_none()
+        && ctx.state.step_crossing.elapsed() <= time.delta().mul_f32(STEP_CROSSING_GRACE_TICKS)
+}
+
+fn snap_to_ground(
+    time: &Time,
+    move_and_slide: &MoveAndSlide,
+    ctx: &mut CtxItem,
+    transform: &mut Transform,
+) {
     let cast_dir = Vec3::Y;
     let cast_len = ctx.cfg.ground_distance;
 
@@ -1780,10 +1890,15 @@ fn snap_to_ground(move_and_slide: &MoveAndSlide, ctx: &mut CtxItem, transform: &
     let Some(hit) = hit else {
         return;
     };
-    if hit.intersects()
-        || hit.normal1.y < ctx.cfg.min_walk_cos
-        || hit.distance <= ctx.cfg.ground_distance
-    {
+    if hit.intersects() || hit.normal1.y < ctx.cfg.min_walk_cos {
+        return;
+    }
+    if hit.distance <= ctx.cfg.ground_distance {
+        return;
+    }
+    // Ground snapping must not undo a validated step before the collider center
+    // reaches the top surface.
+    if is_crossing_step(time, ctx) {
         return;
     }
     let original_position = transform.translation;
@@ -2173,6 +2288,7 @@ fn handle_jump(
             Vec3::Y
         };
     ctx.state.last_tac.reset();
+    ctx.state.step_crossing.set_elapsed(Duration::MAX);
 
     ctx.input.jumped = None;
     ctx.input.tac = None;

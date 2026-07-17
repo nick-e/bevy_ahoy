@@ -172,6 +172,7 @@ pub struct CharacterController {
     pub filter: SpatialQueryFilter,
     pub standing_view_height: f32,
     pub crouch_view_height: f32,
+    /// Maximum downward probe distance used to retain ground contact.
     pub ground_distance: f32,
     pub step_down_detection_distance: f32,
     pub min_walk_cos: f32,
@@ -184,6 +185,7 @@ pub struct CharacterController {
     pub water_slowdown: f32,
     pub gravity: f32,
     pub water_gravity: f32,
+    /// Maximum vertical distance considered by ordinary step traversal.
     pub step_size: f32,
     /// Maximum floor-relative ledge height for grounded crane traversal.
     pub grounded_crane_height: f32,
@@ -213,6 +215,8 @@ pub struct CharacterController {
     pub climbdown_input_buffer: Duration,
     /// Minimum time between crane or mantle starts.
     pub traversal_cooldown: Duration,
+    /// Horizontal depth beyond a blocking contact used to validate step
+    /// support.
     pub min_step_ledge_space: f32,
     pub min_crane_ledge_space: f32,
     /// Minimum horizontal top-surface depth required for a mantle.
@@ -367,6 +371,8 @@ pub struct CharacterControllerState {
     pub last_ground: Stopwatch,
     pub last_tac: Stopwatch,
     pub last_step_up: Stopwatch,
+    /// Time since the most recent ordinary step-up candidate was accepted.
+    pub step_crossing: Stopwatch,
     pub last_step_down: Stopwatch,
     /// Time since the most recent crane or mantle started.
     pub last_traversal: Stopwatch,
@@ -390,6 +396,7 @@ impl Default for CharacterControllerState {
             last_ground: max_stopwatch(),
             last_tac: max_stopwatch(),
             last_step_up: max_stopwatch(),
+            step_crossing: max_stopwatch(),
             last_step_down: max_stopwatch(),
             last_traversal: max_stopwatch(),
             crane: None,

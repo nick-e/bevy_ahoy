@@ -40,5 +40,7 @@ tracing = { workspace = true }
 serde = { workspace = true, optional = true }
 
 [dev-dependencies]
+approx = { workspace = true }
+rstest = { workspace = true }
 # umbrella bevy (default features: render/winit) so examples can use DefaultPlugins
 bevy = { workspace = true }
